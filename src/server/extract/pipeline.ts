@@ -159,38 +159,14 @@ export async function runExtractionPipeline(input: {
     sourceType === 'tiktok' ||
     sourceType === 'instagram'
   ) {
+    let videoData;
     try {
-      const videoData = await extractVideoTextWithYtDlp(safeUrl.toString());
-      const combined = [
-        videoData.title ? `Title: ${videoData.title}` : '',
-        videoData.description ? `Description:\n${videoData.description}` : '',
-        videoData.transcript ? `Transcript:\n${videoData.transcript}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      if (combined.trim().length < 30) {
-        return {
-          status: 'needs_manual_text',
-          sourceType,
-          sourceUrl: safeUrl.toString(),
-          message:
-            'No caption or transcript was available for this video. Paste the video caption or recipe text below.',
-        };
-      }
-
-      const recipe = await extractRecipeWithOllama(
-        combined,
-        videoData.thumbnailUrl,
+      videoData = await extractVideoTextWithYtDlp(safeUrl.toString());
+    } catch (err) {
+      console.error(
+        `[extract/pipeline] video extraction failed for ${safeUrl.toString()}:`,
+        err,
       );
-      return {
-        status: 'ok',
-        extractor: 'ytdlp+ollama',
-        sourceType,
-        sourceUrl: safeUrl.toString(),
-        recipe,
-      };
-    } catch {
       return {
         status: 'needs_manual_text',
         sourceType,
@@ -199,6 +175,36 @@ export async function runExtractionPipeline(input: {
           'This platform blocked automatic reading. Paste the video caption or recipe text below.',
       };
     }
+
+    const combined = [
+      videoData.title ? `Title: ${videoData.title}` : '',
+      videoData.description ? `Description:\n${videoData.description}` : '',
+      videoData.transcript ? `Transcript:\n${videoData.transcript}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    if (combined.trim().length < 30) {
+      return {
+        status: 'needs_manual_text',
+        sourceType,
+        sourceUrl: safeUrl.toString(),
+        message:
+          'No caption or transcript was available for this video. Paste the video caption or recipe text below.',
+      };
+    }
+
+    const recipe = await extractRecipeWithOllama(
+      combined,
+      videoData.thumbnailUrl,
+    );
+    return {
+      status: 'ok',
+      extractor: 'ytdlp+ollama',
+      sourceType,
+      sourceUrl: safeUrl.toString(),
+      recipe,
+    };
   }
 
   // 3. Standard Web URL -> Fetch HTML -> JSON-LD first -> Ollama fallback
