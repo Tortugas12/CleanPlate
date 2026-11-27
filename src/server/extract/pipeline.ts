@@ -6,7 +6,10 @@ import {
   type ExtractedRecipeDraft,
 } from '@/domain/jsonld';
 import type { SourceType } from '@/domain/types';
-import { extractRecipeWithOllama } from './ollama';
+import {
+  extractRecipeWithOllama,
+  OLLAMA_MAX_INPUT_CHARS,
+} from './ollama';
 import { extractVideoTextWithYtDlp } from './ytdlp';
 
 export type ExtractionResult =
@@ -176,13 +179,24 @@ export async function runExtractionPipeline(input: {
       };
     }
 
-    const combined = [
+    const headerParts = [
       videoData.title ? `Title: ${videoData.title}` : '',
       videoData.description ? `Description:\n${videoData.description}` : '',
-      videoData.transcript ? `Transcript:\n${videoData.transcript}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    ].filter(Boolean);
+
+    const priorityText = headerParts
+      .join('\n\n')
+      .slice(0, OLLAMA_MAX_INPUT_CHARS);
+    const remainingBudget =
+      OLLAMA_MAX_INPUT_CHARS - priorityText.length - (priorityText ? 14 : 0);
+
+    let combined = priorityText;
+    if (videoData.transcript && remainingBudget > 40) {
+      const transcriptSection = `Transcript:\n${videoData.transcript.slice(0, remainingBudget)}`;
+      combined = combined
+        ? `${combined}\n\n${transcriptSection}`
+        : transcriptSection;
+    }
 
     if (combined.trim().length < 30) {
       return {

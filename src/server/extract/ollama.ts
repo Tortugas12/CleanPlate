@@ -6,6 +6,9 @@ import {
 } from '@/domain/types';
 import { guessAisle, type ExtractedRecipeDraft } from '@/domain/jsonld';
 
+export const OLLAMA_MAX_INPUT_CHARS = 6000;
+const OLLAMA_TIMEOUT_MS = 300_000; // 5 minutes for cold model loads on low-power iGPU
+
 const RECIPE_SYSTEM_PROMPT = `You are a culinary recipe extractor. Convert the user's messy recipe webpage text, video caption, or transcript into a clean, zero-fluff structured JSON object.
 Rules:
 - Remove all life stories, ads, sponsorships, and filler.
@@ -84,37 +87,85 @@ interface OllamaChatMessage {
   content: string;
 }
 
+interface OllamaChatResponse {
+  message?: { content?: string };
+  total_duration?: number;
+  load_duration?: number;
+  eval_count?: number;
+}
+
 async function callOllamaChat(messages: OllamaChatMessage[]): Promise<string> {
   const baseUrl = (
     process.env.OLLAMA_BASE_URL || 'http://cleanplate-ollama:11434'
   ).replace(/\/+$/, '');
   const model = process.env.OLLAMA_MODEL || 'qwen3.5:4b';
+  const startedAt = Date.now();
 
-  const res = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      options: { temperature: 0, num_ctx: 8192 },
-      messages,
-      format: RECIPE_JSON_SCHEMA,
-    }),
-    signal: AbortSignal.timeout(90_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        think: false,
+        keep_alive: '15m',
+        options: { temperature: 0, num_ctx: 4096 },
+        messages,
+        format: RECIPE_JSON_SCHEMA,
+      }),
+      signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError');
+    console.error(`[ollama] request failed for model=${model} after ${elapsedMs}ms`, {
+      isTimeout,
+      name: err instanceof Error ? err.name : 'UnknownError',
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (isTimeout) {
+      throw new Error(
+        `Local Ollama AI timed out after ${Math.round(OLLAMA_TIMEOUT_MS / 1000)}s while running "${model}".`,
+      );
+    }
+    throw new Error(
+      `Could not reach local Ollama AI at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    console.error(
+      `[ollama] HTTP ${res.status} for model=${model} after ${Date.now() - startedAt}ms: ${errText.slice(0, 500)}`,
+    );
     throw new Error(
       `Ollama request failed (${res.status}): ${errText.slice(0, 200) || res.statusText}`,
     );
   }
 
-  const data = (await res.json()) as {
-    message?: { content?: string };
-  };
+  const data = (await res.json()) as OllamaChatResponse;
+  const totalDurationMs =
+    typeof data.total_duration === 'number'
+      ? Math.round(data.total_duration / 1_000_000)
+      : Date.now() - startedAt;
+  const loadDurationMs =
+    typeof data.load_duration === 'number'
+      ? Math.round(data.load_duration / 1_000_000)
+      : null;
+
+  console.info(
+    `[ollama] completed model=${model} total_duration=${totalDurationMs}ms` +
+      (loadDurationMs !== null ? ` load_duration=${loadDurationMs}ms` : '') +
+      (typeof data.eval_count === 'number' ? ` eval_tokens=${data.eval_count}` : ''),
+  );
+
   const content = data.message?.content?.trim();
   if (!content) {
+    console.error(`[ollama] empty response content for model=${model}`);
     throw new Error('Ollama returned an empty response');
   }
   return content;
@@ -159,7 +210,7 @@ export async function extractRecipeWithOllama(
   cleanedSourceText: string,
   remoteImageUrl: string | null = null,
 ): Promise<ExtractedRecipeDraft> {
-  const trimmed = cleanedSourceText.trim().slice(0, 14_000);
+  const trimmed = cleanedSourceText.trim().slice(0, OLLAMA_MAX_INPUT_CHARS);
   if (trimmed.length < 20) {
     throw new Error('Not enough recipe text found to extract');
   }
@@ -183,8 +234,14 @@ export async function extractRecipeWithOllama(
       lastError = validated.error.issues
         .map((i) => `${i.path.join('.')}: ${i.message}`)
         .join('; ');
+      console.error(
+        `[ollama] schema validation failed on attempt ${attempt + 1}: ${lastError}`,
+      );
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'JSON parse error';
+      console.error(
+        `[ollama] JSON parse failed on attempt ${attempt + 1}: ${lastError}`,
+      );
     }
 
     messages.push(

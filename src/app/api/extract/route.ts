@@ -4,6 +4,7 @@ import { requireAuth } from '@/server/auth';
 import { runExtractionPipeline } from '@/server/extract/pipeline';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 300;
 
 const extractRequestSchema = z
   .object({
