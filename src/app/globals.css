@@ -1,0 +1,115 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --cp-canvas: #fafaf8;
+  --cp-surface: #ffffff;
+  --cp-surface-muted: #f3f2ed;
+  --cp-border: #e5e3dc;
+  --cp-ink: #1a1a18;
+  --cp-ink-muted: #57564f;
+  --cp-accent: #d95d39;
+  --cp-accent-hover: #bf4d2b;
+  --cp-accent-soft: #fcece7;
+  --cp-pantry: #2e7d5b;
+  --cp-pantry-soft: #e6f4ed;
+  --cp-danger: #c62828;
+  --cp-danger-soft: #fdecea;
+}
+
+.dark {
+  --cp-canvas: #121210;
+  --cp-surface: #1e1e1b;
+  --cp-surface-muted: #282824;
+  --cp-border: #33332e;
+  --cp-ink: #f5f4f0;
+  --cp-ink-muted: #b5b3aa;
+  --cp-accent: #e56d49;
+  --cp-accent-hover: #f07d5a;
+  --cp-accent-soft: #3a231c;
+  --cp-pantry: #43a378;
+  --cp-pantry-soft: #1b3328;
+  --cp-danger: #ef5350;
+  --cp-danger-soft: #3b1d1d;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--cp-canvas);
+    color: var(--cp-ink);
+    font-family:
+      ui-sans-serif,
+      system-ui,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      "Helvetica Neue",
+      Arial,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  * {
+    border-color: var(--cp-border);
+  }
+}
+
+.cp-canvas {
+  background-color: var(--cp-canvas);
+}
+
+.cp-surface {
+  background-color: var(--cp-surface);
+}
+
+.cp-surface-muted {
+  background-color: var(--cp-surface-muted);
+}
+
+.cp-ink {
+  color: var(--cp-ink);
+}
+
+.cp-ink-muted {
+  color: var(--cp-ink-muted);
+}
+
+.cp-border {
+  border-color: var(--cp-border);
+}
+
+.cp-accent-bg {
+  background-color: var(--cp-accent);
+  color: #ffffff;
+}
+
+.cp-accent-bg:hover {
+  background-color: var(--cp-accent-hover);
+}
+
+.cp-accent-text {
+  color: var(--cp-accent);
+}
+
+.cp-accent-soft {
+  background-color: var(--cp-accent-soft);
+  color: var(--cp-accent);
+}
+
+.cp-pantry-badge {
+  background-color: var(--cp-pantry-soft);
+  color: var(--cp-pantry);
+}
+
+.cp-danger-soft {
+  background-color: var(--cp-danger-soft);
+  color: var(--cp-danger);
+}
+
+/* Safe area padding for iOS PWA bottom bar */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}

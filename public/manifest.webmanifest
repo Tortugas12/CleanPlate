@@ -1,0 +1,23 @@
+{
+  "name": "CleanPlate — Kitchen & Recipe Manager",
+  "short_name": "CleanPlate",
+  "description": "Self-hosted household recipe library, pantry tracker, cook mode, meal planner, and live grocery list.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAFAF8",
+  "theme_color": "#D95D39",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>CleanPlate</Name>
+  <Repository>ghcr.io/tortugas12/cleanplate:latest</Repository>
+  <Registry>https://github.com/Tortugas12/CleanPlate/pkgs/container/cleanplate</Registry>
+  <Network>cleanplate-net</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Tortugas12/CleanPlate/issues</Support>
+  <Project>https://github.com/Tortugas12/CleanPlate</Project>
+  <Overview>CleanPlate is a self-hosted household recipe library, shared At-Home Pantry tracker, distraction-free Cook Mode (Screen Wake Lock, resizable text, inline timers), weekly meal planner, and live grocery list backed by MariaDB and a local Ollama AI agent.</Overview>
+  <Category>HomeAutomation: Productivity: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:3000]</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/cleanplate.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/icon.png</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Requires a MariaDB container and an Ollama container attached to the same custom Docker network (cleanplate-net). Create once with: docker network create cleanplate-net</Requires>
+  <Config Name="Web UI Port" Target="3000" Default="3000" Mode="tcp" Description="CleanPlate web interface port" Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="App Data &amp; Cached Images" Target="/data" Default="/mnt/user/appdata/cleanplate" Mode="rw" Description="Persistent storage for locally cached recipe images" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cleanplate</Config>
+  <Config Name="MariaDB Host" Target="DB_HOST" Default="cleanplate-mariadb" Mode="" Description="MariaDB container hostname on cleanplate-net" Type="Variable" Display="always" Required="true" Mask="false">cleanplate-mariadb</Config>
+  <Config Name="MariaDB Port" Target="DB_PORT" Default="3306" Mode="" Description="MariaDB port" Type="Variable" Display="always" Required="true" Mask="false">3306</Config>
+  <Config Name="MariaDB User" Target="DB_USER" Default="cleanplate" Mode="" Description="MariaDB database user" Type="Variable" Display="always" Required="true" Mask="false">cleanplate</Config>
+  <Config Name="MariaDB Password" Target="DB_PASSWORD" Default="" Mode="" Description="MariaDB database password" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="MariaDB Database Name" Target="DB_NAME" Default="cleanplate" Mode="" Description="MariaDB database name" Type="Variable" Display="always" Required="true" Mask="false">cleanplate</Config>
+  <Config Name="Ollama Base URL" Target="OLLAMA_BASE_URL" Default="http://cleanplate-ollama:11434" Mode="" Description="Local Ollama API URL on cleanplate-net" Type="Variable" Display="always" Required="true" Mask="false">http://cleanplate-ollama:11434</Config>
+  <Config Name="Ollama Model" Target="OLLAMA_MODEL" Default="qwen3.5:4b" Mode="" Description="Local Ollama model for fluff-free recipe extraction (e.g. qwen3.5:4b, gemma4:e4b, phi4-mini)" Type="Variable" Display="always" Required="true" Mask="false">qwen3.5:4b</Config>
+  <Config Name="Session Secret" Target="SESSION_SECRET" Default="" Mode="" Description="Random 32+ character hex secret for signing household session cookies (openssl rand -hex 32)" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Cookie Secure Flag" Target="COOKIE_SECURE" Default="false" Mode="" Description="Set to true when accessed exclusively over HTTPS (reverse proxy / Tailscale)" Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Unraid user ID (nobody = 99)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Unraid group ID (users = 100)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+</Container>

@@ -1,0 +1,59 @@
+services:
+  cleanplate-mariadb:
+    image: mariadb:11
+    container_name: cleanplate-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: root-dev-password
+      MARIADB_DATABASE: cleanplate
+      MARIADB_USER: cleanplate
+      MARIADB_PASSWORD: cleanplate-dev-password
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    networks:
+      - cleanplate-net
+
+  cleanplate-ollama:
+    image: ollama/ollama:latest
+    container_name: cleanplate-ollama
+    restart: unless-stopped
+    # Uncomment on Linux/Unraid with Intel UHD iGPU for built-in Vulkan acceleration:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - cleanplate-net
+
+  cleanplate:
+    build: .
+    container_name: cleanplate
+    restart: unless-stopped
+    depends_on:
+      - cleanplate-mariadb
+      - cleanplate-ollama
+    ports:
+      - "3000:3000"
+    environment:
+      DB_HOST: cleanplate-mariadb
+      DB_PORT: 3306
+      DB_USER: cleanplate
+      DB_PASSWORD: cleanplate-dev-password
+      DB_NAME: cleanplate
+      OLLAMA_BASE_URL: http://cleanplate-ollama:11434
+      OLLAMA_MODEL: qwen3.5:4b
+      SESSION_SECRET: dev-session-secret-change-in-production-32chars
+      PUID: 99
+      PGID: 100
+    volumes:
+      - ./data:/data
+    networks:
+      - cleanplate-net
+
+networks:
+  cleanplate-net:
+    driver: bridge
+
+volumes:
+  mariadb_data:
+  ollama_data:
