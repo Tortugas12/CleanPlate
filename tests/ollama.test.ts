@@ -32,13 +32,36 @@ describe('ollama configuration helpers', () => {
     expect(getOllamaModel()).toBe(DEFAULT_OLLAMA_MODEL);
     expect(DEFAULT_OLLAMA_MODEL).toBe('qwen2.5:1.5b');
     expect(getOllamaKeepAlive()).toBe(DEFAULT_OLLAMA_KEEP_ALIVE);
-    expect(DEFAULT_OLLAMA_KEEP_ALIVE).toBe('-1');
+    expect(DEFAULT_OLLAMA_KEEP_ALIVE).toBe(-1);
     expect(getOllamaMaxInputChars()).toBe(DEFAULT_OLLAMA_MAX_INPUT_CHARS);
     expect(DEFAULT_OLLAMA_MAX_INPUT_CHARS).toBe(3500);
     expect(getOllamaNumPredict()).toBe(DEFAULT_OLLAMA_NUM_PREDICT);
     expect(DEFAULT_OLLAMA_NUM_PREDICT).toBe(1024);
     expect(getOllamaTimeoutMs()).toBe(DEFAULT_OLLAMA_TIMEOUT_MS);
     expect(DEFAULT_OLLAMA_TIMEOUT_MS).toBe(180_000);
+  });
+
+  it('returns JSON numbers for integer OLLAMA_KEEP_ALIVE values and preserves duration strings', () => {
+    delete process.env.OLLAMA_KEEP_ALIVE;
+    expect(getOllamaKeepAlive()).toBe(-1);
+
+    process.env.OLLAMA_KEEP_ALIVE = '  ';
+    expect(getOllamaKeepAlive()).toBe(-1);
+
+    process.env.OLLAMA_KEEP_ALIVE = '-1';
+    expect(getOllamaKeepAlive()).toBe(-1);
+
+    process.env.OLLAMA_KEEP_ALIVE = '0';
+    expect(getOllamaKeepAlive()).toBe(0);
+
+    process.env.OLLAMA_KEEP_ALIVE = '300';
+    expect(getOllamaKeepAlive()).toBe(300);
+
+    process.env.OLLAMA_KEEP_ALIVE = '-1m';
+    expect(getOllamaKeepAlive()).toBe('-1m');
+
+    process.env.OLLAMA_KEEP_ALIVE = '24h';
+    expect(getOllamaKeepAlive()).toBe('24h');
   });
 
   it('clamps numeric env overrides safely', () => {
@@ -116,7 +139,7 @@ describe('callOllamaChatDetailed', () => {
     const [, init] = fetchSpy.mock.calls[0] ?? [];
     const payload = JSON.parse(String(init?.body)) as {
       model: string;
-      keep_alive: string;
+      keep_alive: string | number;
       think: boolean;
       stream: boolean;
       options: {
@@ -128,7 +151,7 @@ describe('callOllamaChatDetailed', () => {
     };
 
     expect(payload.model).toBe('qwen2.5:1.5b');
-    expect(payload.keep_alive).toBe('-1');
+    expect(payload.keep_alive).toBe(-1);
     expect(payload.think).toBe(false);
     expect(payload.stream).toBe(false);
     expect(payload.options).toEqual({

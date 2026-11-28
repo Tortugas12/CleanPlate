@@ -155,10 +155,13 @@ const BLOCKED_DOMAIN_PATTERNS: RegExp[] = [
 const LISTICLE_TITLE_PATTERNS: RegExp[] = [
   /^\s*(?:the\s+|top\s+|best\s+)?\d+\+?\s+(?:easy|best|quick|healthy|simple|delicious|cheap|favorite|amazing|ultimate|weeknight|comfort|family|dinner|lunch|breakfast|meal|meals|recipe|recipes|dish|dishes|food|foods|snack|snacks|dessert|desserts|ways|ideas|things)\b/i,
   /\b\d+\+?\s+(?:meals|recipes|dinners|lunches|breakfasts|ideas|dishes)\s+(?:for|to|that|you|under|in)\b/i,
+  /^(?:the\s+)?(?:best|top|easy|quick|healthy|simple|favorite|ultimate|budget)\s+[\w\s-]{0,40}\b(?:meals|recipes|dinners|lunches|breakfasts|ideas|dishes)\b/i,
+  /\b(?:dinner|meal|lunch|breakfast|recipe|weeknight)\s+ideas\b/i,
+  /^what\s+to\s+(?:make|cook)\s+for\b/i,
 ];
 
 const LISTICLE_URL_PATH_REGEX =
-  /(?:^|\/)(?:roundup|roundups|meal-ideas|dinner-ideas|recipe-ideas|collections?|galleries|gallery|slideshows?|lists?|best-[^/]+-recipes|meal-prep-ideas)(?:\/|$)/i;
+  /(?:^|\/)(?:roundup|roundups|meal-ideas|dinner-ideas|recipe-ideas|collections?|galleries|gallery|slideshows?|lists?|best-[^/]+-recipes|meal-prep-ideas|category|categories|tag|tags|topics?|menus?|ideas|recipes\/\d+|recipes\/[a-z]+\/?$)(?:\/|$)/i;
 
 const TRACKING_PARAM_EXACT = new Set([
   'fbclid',
@@ -180,8 +183,8 @@ const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
 const ENRICH_CONCURRENCY = 5;
 const ENRICH_MAX_ITEMS = 10;
-const ENRICH_TIMEOUT_MS = 2500;
-const ENRICH_MAX_BYTES = 64 * 1024;
+const ENRICH_TIMEOUT_MS = 4000;
+const ENRICH_MAX_BYTES = 256 * 1024;
 
 interface CacheEntry {
   items: DiscoverResultItem[];
@@ -737,6 +740,9 @@ export async function enrichSearchResults(
   }));
 
   let cursor = 0;
+  let attemptedCount = 0;
+  let failedCount = 0;
+
   async function worker(): Promise<void> {
     while (cursor < targetCount) {
       const idx = cursor++;
@@ -748,14 +754,16 @@ export async function enrichSearchResults(
         continue;
       }
 
+      attemptedCount++;
       try {
         const safeUrl = await assertSafePublicUrl(entry.item.url);
         const res = await fetchFn(safeUrl.toString(), {
           method: 'GET',
           headers: {
             'User-Agent':
-              'Mozilla/5.0 (compatible; CleanPlate/1.0; +https://github.com/Tortugas12/CleanPlate)',
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
           },
           redirect: 'follow',
           signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS),
@@ -763,6 +771,7 @@ export async function enrichSearchResults(
 
         if (!res.ok) {
           await res.body?.cancel().catch(() => undefined);
+          failedCount++;
           continue;
         }
 
@@ -773,6 +782,7 @@ export async function enrichSearchResults(
           !contentType.includes('application/xhtml+xml')
         ) {
           await res.body?.cancel().catch(() => undefined);
+          failedCount++;
           continue;
         }
 
@@ -797,6 +807,7 @@ export async function enrichSearchResults(
           };
         }
       } catch {
+        failedCount++;
         // Keep original search item if enrichment times out or fails
       }
     }
@@ -805,8 +816,20 @@ export async function enrichSearchResults(
   const workerCount = Math.min(ENRICH_CONCURRENCY, targetCount);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
+  if (attemptedCount > 0 && failedCount === attemptedCount) {
+    console.warn(
+      `[discover] Metadata enrichment failed for all ${attemptedCount} upstream URLs; keeping original search results`,
+    );
+  }
+
   const kept = enrichedMeta.filter((e) => !e.drop);
-  kept.sort((a, b) => {
+  const verifiedCount = kept.filter((e) => e.hasRecipeSchema).length;
+  const filtered =
+    verifiedCount >= 4
+      ? kept.filter((e) => e.hasRecipeSchema || Boolean(e.item.imageUrl))
+      : kept;
+
+  filtered.sort((a, b) => {
     const scoreA =
       (a.hasRecipeSchema ? 2 : 0) + (a.item.imageUrl ? 1 : 0);
     const scoreB =
@@ -815,7 +838,7 @@ export async function enrichSearchResults(
     return a.originalIndex - b.originalIndex;
   });
 
-  return kept.map((e) => e.item);
+  return filtered.map((e) => e.item);
 }
 
 function getCachedEntry(key: string): CacheEntry | null {

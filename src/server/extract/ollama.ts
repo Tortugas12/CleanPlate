@@ -7,7 +7,7 @@ import {
 import { guessAisle, type ExtractedRecipeDraft } from '@/domain/jsonld';
 
 export const DEFAULT_OLLAMA_MODEL = 'qwen2.5:1.5b';
-export const DEFAULT_OLLAMA_KEEP_ALIVE = '-1';
+export const DEFAULT_OLLAMA_KEEP_ALIVE = -1;
 export const DEFAULT_OLLAMA_MAX_INPUT_CHARS = 3500;
 export const DEFAULT_OLLAMA_NUM_PREDICT = 1024;
 export const DEFAULT_OLLAMA_TIMEOUT_MS = 180_000;
@@ -35,8 +35,11 @@ export function getOllamaModel(): string {
   return process.env.OLLAMA_MODEL?.trim() || DEFAULT_OLLAMA_MODEL;
 }
 
-export function getOllamaKeepAlive(): string {
-  return process.env.OLLAMA_KEEP_ALIVE?.trim() || DEFAULT_OLLAMA_KEEP_ALIVE;
+export function getOllamaKeepAlive(): string | number {
+  const raw = process.env.OLLAMA_KEEP_ALIVE?.trim();
+  if (!raw) return DEFAULT_OLLAMA_KEEP_ALIVE;
+  if (/^-?\d+$/.test(raw)) return Number(raw);
+  return raw;
 }
 
 export function getOllamaMaxInputChars(): number {

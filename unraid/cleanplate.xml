@@ -14,6 +14,7 @@
   <WebUI>http://[IP]:[PORT:3000]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/cleanplate.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/icon.png</Icon>
+  <TailscaleStateDir>/data/.tailscale_state</TailscaleStateDir>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>
@@ -30,7 +31,7 @@
   <Config Name="MariaDB Database Name" Target="DB_NAME" Default="cleanplate" Mode="" Description="MariaDB database name" Type="Variable" Display="always" Required="true" Mask="false">cleanplate</Config>
   <Config Name="Ollama Base URL" Target="OLLAMA_BASE_URL" Default="http://cleanplate-ollama:11434" Mode="" Description="Local Ollama API URL on cleanplate-net" Type="Variable" Display="always" Required="true" Mask="false">http://cleanplate-ollama:11434</Config>
   <Config Name="Ollama Model" Target="OLLAMA_MODEL" Default="qwen2.5:1.5b" Mode="" Description="Local Ollama model for fluff-free recipe extraction (default: qwen2.5:1.5b; pull with: docker exec cleanplate-ollama ollama pull qwen2.5:1.5b)" Type="Variable" Display="always" Required="true" Mask="false">qwen2.5:1.5b</Config>
-  <Config Name="Ollama Keep Alive (Optional)" Target="OLLAMA_KEEP_ALIVE" Default="-1" Mode="" Description="How long Ollama keeps the model loaded in memory (-1 keeps the ~1 GB model warm permanently to avoid cold-start delays)" Type="Variable" Display="advanced" Required="false" Mask="false">-1</Config>
+  <Config Name="Ollama Keep Alive (Optional)" Target="OLLAMA_KEEP_ALIVE" Default="-1m" Mode="" Description="How long Ollama keeps the model loaded in memory (-1m or -1 keeps the ~1 GB model warm permanently to avoid cold-start delays)" Type="Variable" Display="advanced" Required="false" Mask="false">-1m</Config>
   <Config Name="Ollama Max Input Chars (Optional)" Target="OLLAMA_MAX_INPUT_CHARS" Default="3500" Mode="" Description="Maximum cleaned characters sent to Ollama per extraction (clamped 1000-12000; lower values speed up low-power iGPU prefill)" Type="Variable" Display="advanced" Required="false" Mask="false">3500</Config>
   <Config Name="Ollama Max Output Tokens (Optional)" Target="OLLAMA_NUM_PREDICT" Default="1024" Mode="" Description="Maximum JSON output tokens generated per Ollama call (clamped 256-4096; prevents runaway generation loops)" Type="Variable" Display="advanced" Required="false" Mask="false">1024</Config>
   <Config Name="Ollama Timeout ms (Optional)" Target="OLLAMA_TIMEOUT_MS" Default="180000" Mode="" Description="Request timeout in milliseconds for local Ollama extraction (clamped 15000-600000; default 180000 = 3 minutes)" Type="Variable" Display="advanced" Required="false" Mask="false">180000</Config>

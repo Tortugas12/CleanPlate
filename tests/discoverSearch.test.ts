@@ -702,4 +702,139 @@ describe('discover search helpers', () => {
     );
     expect(direct).toHaveLength(1);
   });
+
+  it('filters non-numbered roundup/category titles and paths while allowing single recipes', () => {
+    expect(
+      isListicleOrRoundup(
+        'Best Easy Weeknight Dinners',
+        'https://example.com/weeknight-roundup',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Quick Healthy Chicken Meals',
+        'https://example.com/chicken-meals',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Easy Dinner Ideas',
+        'https://example.com/dinner-stuff',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'What to Make for Dinner Tonight',
+        'https://example.com/tonight',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Chicken',
+        'https://example.com/category/chicken',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Dinner',
+        'https://www.allrecipes.com/recipes/17562/dinner/',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Pasta',
+        'https://example.com/recipes/pasta/',
+      ),
+    ).toBe(true);
+
+    // Single recipes must remain allowed
+    expect(
+      isListicleOrRoundup(
+        '30-Minute Garlic Butter Chicken',
+        'https://www.budgetbytes.com/30-minute-garlic-butter-chicken/',
+      ),
+    ).toBe(false);
+    expect(
+      isListicleOrRoundup(
+        'Easy Chicken Parmesan Recipe',
+        'https://www.recipetineats.com/chicken-parmesan/',
+      ),
+    ).toBe(false);
+    expect(
+      isListicleOrRoundup(
+        'Quick Garlic Butter Salmon',
+        'https://example.com/recipes/quick-garlic-butter-salmon/',
+      ),
+    ).toBe(false);
+  });
+
+  it('reads up to 256 KB during enrichment and prunes unverified imageless items when >= 4 verified recipes exist', async () => {
+    const padding = '/* css */'.repeat(12_000); // ~108 KB before JSON-LD (> 64 KB)
+    const largeRecipeHtml = `
+      <html>
+        <head>
+          <style>${padding}</style>
+          <script type="application/ld+json">
+            {"@type":"Recipe","name":"Deep Pasta","image":"https://cdn.example.com/deep-pasta.jpg"}
+          </script>
+        </head>
+      </html>
+    `;
+
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('unverified-no-img.example')) {
+        return new Response('<html><head><title>Plain Post</title></head></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.includes('unverified-with-img.example')) {
+        return new Response(
+          '<html><head><meta property="og:image" content="https://cdn.example.com/og.jpg" /></head></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      return new Response(largeRecipeHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    });
+
+    const items = [
+      {
+        title: 'Unverified No Image',
+        url: 'https://unverified-no-img.example/post',
+        normalizedUrl: 'https://unverified-no-img.example/post',
+        domain: 'unverified-no-img.example',
+        snippet: 'No schema and no photo',
+      },
+      {
+        title: 'Unverified With Image',
+        url: 'https://unverified-with-img.example/post',
+        normalizedUrl: 'https://unverified-with-img.example/post',
+        domain: 'unverified-with-img.example',
+        snippet: 'Has og:image',
+      },
+      ...[1, 2, 3, 4].map((n) => ({
+        title: `Verified Recipe ${n}`,
+        url: `https://verified-${n}.example/recipe`,
+        normalizedUrl: `https://verified-${n}.example/recipe`,
+        domain: `verified-${n}.example`,
+        snippet: 'Real recipe',
+      })),
+    ];
+
+    const enriched = await enrichSearchResults(items, mockFetch);
+
+    // 4 verified + 1 unverified with image kept; unverified imageless dropped
+    expect(enriched).toHaveLength(5);
+    expect(
+      enriched.some((i) => i.domain === 'unverified-no-img.example'),
+    ).toBe(false);
+    expect(
+      enriched.some((i) => i.domain === 'unverified-with-img.example'),
+    ).toBe(true);
+    expect(enriched[0]?.imageUrl).toBe('https://cdn.example.com/deep-pasta.jpg');
+  });
 });

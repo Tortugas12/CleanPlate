@@ -110,9 +110,9 @@ describe('GET /api/discover/image', () => {
     expect(res.status).toBe(502);
   });
 
-  it('proxies safe raster images with cache and nosniff headers', async () => {
+  it('proxies safe raster images with cache, nosniff, browser UA, and origin Referer headers', async () => {
     const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(bytes, {
         status: 200,
         headers: { 'Content-Type': 'image/jpeg; charset=binary' },
@@ -128,6 +128,13 @@ describe('GET /api/discover/image', () => {
     expect(res.headers.get('Content-Type')).toBe('image/jpeg');
     expect(res.headers.get('Cache-Control')).toContain('max-age=86400');
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+
+    const [, init] = fetchSpy.mock.calls[0] ?? [];
+    const reqHeaders = init?.headers as Record<string, string>;
+    expect(reqHeaders['User-Agent']).toContain('Chrome/131.0.0.0');
+    expect(reqHeaders['Accept-Language']).toBe('en-US,en;q=0.9');
+    expect(reqHeaders.Referer).toBe('https://example.com/');
+
     const body = new Uint8Array(await res.arrayBuffer());
     expect(Array.from(body)).toEqual([0xff, 0xd8, 0xff, 0xe0]);
   });
