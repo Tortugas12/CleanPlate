@@ -117,6 +117,8 @@ export async function GET(request: Request) {
       provider: rec.provider,
       cached: rec.cached,
       rateLimited: rec.rateLimited ?? false,
+      fallbackUsed: rec.fallbackUsed ?? false,
+      fallbackReason: rec.fallbackReason ?? null,
       message: rec.message ?? null,
       sections: rec.sections.map((section) => ({
         ...section,
@@ -166,6 +168,8 @@ export async function GET(request: Request) {
     category: category ?? null,
     provider: outcome.provider,
     cached: outcome.cached,
+    fallbackUsed: outcome.fallbackUsed ?? false,
+    fallbackReason: outcome.fallbackReason ?? null,
     items: attachSavedStatus(outcome.items, savedMap),
   });
 }

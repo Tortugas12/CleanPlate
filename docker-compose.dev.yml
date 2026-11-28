@@ -42,9 +42,12 @@ services:
       DB_NAME: cleanplate
       OLLAMA_BASE_URL: http://cleanplate-ollama:11434
       OLLAMA_MODEL: qwen2.5:3b
-      # Optional self-hosted SearXNG URL for Discover tab (leave blank for DuckDuckGo fallback)
+      # Optional self-hosted SearXNG URL for full web recipe search (leave blank for Brave/DuckDuckGo/TheMealDB fallback)
       SEARXNG_URL: ""
+      # Optional Brave Search API key for Discover web search
+      BRAVE_SEARCH_API_KEY: ""
       SESSION_SECRET: dev-session-secret-change-in-production-32chars
+      COOKIE_SECURE: "false"
       PUID: 99
       PGID: 100
     volumes:

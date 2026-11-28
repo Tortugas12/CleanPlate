@@ -3,7 +3,9 @@ import {
   buildRecipeSearchQuery,
   decodeDuckDuckGoUrl,
   decodeHtmlEntities,
+  getDiscoverRecommendations,
   isBlockedRecipeDomain,
+  mapBraveResults,
   mapSearxngResults,
   normalizeRecipeUrl,
   parseDuckDuckGoHtml,
@@ -46,14 +48,31 @@ const DDG_FIXTURE_HTML = `
 </html>
 `;
 
+const DDG_LITE_FIXTURE_HTML = `
+<html>
+<body>
+  <table>
+    <tr>
+      <td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.recipetineats.com%2Fgarlic-shrimp%2F" class="result-link">Garlic Butter Shrimp</a></td>
+    </tr>
+    <tr>
+      <td class="result-snippet">Ready in 10 minutes with fresh lemon.</td>
+    </tr>
+  </table>
+</body>
+</html>
+`;
+
 describe('discover search helpers', () => {
   beforeEach(() => {
     resetDiscoverCacheAndPacingForTests();
     delete process.env.SEARXNG_URL;
+    delete process.env.BRAVE_SEARCH_API_KEY;
   });
 
   afterEach(() => {
     delete process.env.SEARXNG_URL;
+    delete process.env.BRAVE_SEARCH_API_KEY;
     vi.restoreAllMocks();
   });
 
@@ -118,7 +137,7 @@ describe('discover search helpers', () => {
     );
   });
 
-  it('parses DuckDuckGo HTML fixture, decodes entities, filters blocked domains, and deduplicates normalized URLs', () => {
+  it('parses DuckDuckGo HTML and Lite fixtures, decodes entities, filters blocked domains, and deduplicates normalized URLs', () => {
     const items = parseDuckDuckGoHtml(DDG_FIXTURE_HTML);
     expect(items).toHaveLength(2);
     expect(items[0]).toEqual({
@@ -135,9 +154,17 @@ describe('discover search helpers', () => {
       domain: 'budgetbytes.com',
       snippet: 'Easy weeknight chicken <30 mins.',
     });
+
+    const liteItems = parseDuckDuckGoHtml(DDG_LITE_FIXTURE_HTML);
+    expect(liteItems).toHaveLength(1);
+    expect(liteItems[0]).toMatchObject({
+      title: 'Garlic Butter Shrimp',
+      domain: 'recipetineats.com',
+      snippet: 'Ready in 10 minutes with fresh lemon.',
+    });
   });
 
-  it('maps SearXNG JSON responses and filters blocked domains', () => {
+  it('maps SearXNG and Brave JSON responses and filters blocked domains', () => {
     const mapped = mapSearxngResults({
       results: [
         {
@@ -157,6 +184,25 @@ describe('discover search helpers', () => {
     expect(mapped[0]?.normalizedUrl).toBe(
       'https://kingarthurbaking.com/recipes/gf-pancakes',
     );
+
+    const braveMapped = mapBraveResults({
+      web: {
+        results: [
+          {
+            title: 'Brave Salmon Bowl',
+            url: 'https://www.skinnytaste.com/salmon-bowl/',
+            description: 'Healthy weeknight salmon rice bowl.',
+          },
+          {
+            title: 'Pinterest Board',
+            url: 'https://www.pinterest.com/pin/999',
+            description: 'Ignore this pin.',
+          },
+        ],
+      },
+    });
+    expect(braveMapped).toHaveLength(1);
+    expect(braveMapped[0]?.domain).toBe('skinnytaste.com');
   });
 
   it('uses TTL cache on repeat searches and bypasses when refresh is true', async () => {
@@ -202,50 +248,193 @@ describe('discover search helpers', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('prefers SearXNG when SEARXNG_URL is configured and falls back to DuckDuckGo on error', async () => {
+  it('follows multi-tier order: SearXNG (403) -> Brave -> DDG HTML (202) -> DDG Lite -> TheMealDB fallback', async () => {
     process.env.SEARXNG_URL = 'http://searxng.local:8080';
+    process.env.BRAVE_SEARCH_API_KEY = 'test-brave-key';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const searxSuccessFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          results: [
-            {
-              title: 'SearXNG Taco Recipe',
-              url: 'https://www.loveandlemons.com/tacos/',
-              content: 'Fresh vegetarian tacos.',
+    // SearXNG 403 -> Brave succeeds
+    const braveFallbackFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            web: {
+              results: [
+                {
+                  title: 'Brave Taco Recipe',
+                  url: 'https://www.loveandlemons.com/tacos/',
+                  description: 'Fresh vegetarian tacos.',
+                },
+              ],
             },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
 
-    const searxOutcome = await searchRecipes({
+    const braveOutcome = await searchRecipes({
       query: 'tacos',
-      fetchFn: searxSuccessFetch,
+      fetchFn: braveFallbackFetch,
     });
-    expect(searxOutcome.ok).toBe(true);
-    if (searxOutcome.ok) {
-      expect(searxOutcome.provider).toBe('searxng');
-      expect(searxOutcome.items[0]?.title).toBe('SearXNG Taco Recipe');
+    expect(braveOutcome.ok).toBe(true);
+    if (braveOutcome.ok) {
+      expect(braveOutcome.provider).toBe('brave');
+      expect(braveOutcome.items[0]?.title).toBe('Brave Taco Recipe');
     }
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('search.formats'),
+    );
 
     resetDiscoverCacheAndPacingForTests();
 
-    const fallbackFetch = vi
+    // SearXNG 500 -> Brave 429 -> DDG HTML 202 -> DDG Lite 200
+    const ddgLiteFallbackFetch = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response('Server Error', { status: 500 }))
-      .mockResolvedValueOnce(new Response(DDG_FIXTURE_HTML, { status: 200 }));
+      .mockResolvedValueOnce(new Response('Rate Limited', { status: 429 }))
+      .mockResolvedValueOnce(new Response('Challenge', { status: 202 }))
+      .mockResolvedValueOnce(new Response(DDG_LITE_FIXTURE_HTML, { status: 200 }));
 
-    const fallbackOutcome = await searchRecipes({
-      query: 'garlic pasta',
-      fetchFn: fallbackFetch,
+    const ddgLiteOutcome = await searchRecipes({
+      query: 'garlic shrimp',
+      fetchFn: ddgLiteFallbackFetch,
     });
-    expect(fallbackOutcome.ok).toBe(true);
-    if (fallbackOutcome.ok) {
-      expect(fallbackOutcome.provider).toBe('duckduckgo');
-      expect(fallbackOutcome.items).toHaveLength(2);
+    expect(ddgLiteOutcome.ok).toBe(true);
+    if (ddgLiteOutcome.ok) {
+      expect(ddgLiteOutcome.provider).toBe('duckduckgo');
+      expect(ddgLiteOutcome.items[0]?.title).toBe('Garlic Butter Shrimp');
     }
-    expect(fallbackFetch).toHaveBeenCalledTimes(2);
+    expect(ddgLiteFallbackFetch).toHaveBeenCalledTimes(4);
+
+    resetDiscoverCacheAndPacingForTests();
+    delete process.env.SEARXNG_URL;
+    delete process.env.BRAVE_SEARCH_API_KEY;
+
+    // DDG HTML 202 -> DDG Lite 202 -> TheMealDB fallback
+    const mealDbFallbackFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Challenge', { status: 202 }))
+      .mockResolvedValueOnce(new Response('Challenge', { status: 202 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            meals: [
+              {
+                idMeal: '52772',
+                strMeal: 'Teriyaki Chicken Casserole',
+                strCategory: 'Chicken',
+                strArea: 'Japanese',
+                strMealThumb:
+                  'https://www.themealdb.com/images/media/meals/wvpsxx1468256321.jpg',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const mealDbOutcome = await searchRecipes({
+      query: 'teriyaki chicken',
+      fetchFn: mealDbFallbackFetch,
+    });
+    expect(mealDbOutcome.ok).toBe(true);
+    if (mealDbOutcome.ok) {
+      expect(mealDbOutcome.provider).toBe('themealdb');
+      expect(mealDbOutcome.fallbackUsed).toBe(true);
+      expect(mealDbOutcome.fallbackReason).toContain('rate-limited');
+      expect(mealDbOutcome.items[0]?.url).toBe(
+        'https://www.themealdb.com/meal/52772',
+      );
+      expect(mealDbOutcome.items[0]?.imageUrl).toContain('/preview');
+    }
+  });
+
+  it('uses TheMealDB directly for zero-config recommendations and never calls DuckDuckGo', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      expect(url).not.toContain('duckduckgo.com');
+      expect(url).toContain('themealdb.com');
+      const cat = new URL(url).searchParams.get('c') ?? 'Meal';
+      return new Response(
+        JSON.stringify({
+          meals: [
+            {
+              idMeal: `${cat.length}10`,
+              strMeal: `${cat} Delight`,
+              strMealThumb: `https://www.themealdb.com/images/media/meals/${cat}.jpg`,
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const rec = await getDiscoverRecommendations({
+      perSectionLimit: 4,
+      fetchFn: fetchMock,
+    });
+    expect(rec.ok).toBe(true);
+    if (rec.ok) {
+      expect(rec.provider).toBe('themealdb');
+      expect(rec.fallbackUsed).toBeUndefined();
+      expect(rec.sections).toHaveLength(4);
+    }
+  });
+
+  it('uses SearXNG for recommendations when configured and falls back per-shelf to TheMealDB without hitting DDG', async () => {
+    process.env.SEARXNG_URL = 'http://searxng.local:8080';
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    let searxCalls = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      expect(url).not.toContain('duckduckgo.com');
+      if (url.startsWith('http://searxng.local:8080')) {
+        searxCalls++;
+        if (searxCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  title: 'SearXNG Weeknight Pasta',
+                  url: 'https://www.seriouseats.com/pasta/',
+                  content: 'Quick dinner.',
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('SearXNG down', { status: 500 });
+      }
+      // TheMealDB fallback for failed shelf
+      return new Response(
+        JSON.stringify({
+          meals: [
+            {
+              idMeal: '52800',
+              strMeal: 'Fallback MealDB Dish',
+              strMealThumb:
+                'https://www.themealdb.com/images/media/meals/52800.jpg',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const rec = await getDiscoverRecommendations({
+      perSectionLimit: 3,
+      fetchFn: fetchMock,
+    });
+    expect(rec.ok).toBe(true);
+    if (rec.ok) {
+      expect(rec.fallbackUsed).toBe(true);
+      expect(rec.sections).toHaveLength(4);
+      expect(rec.sections[0]?.items[0]?.title).toBe('SearXNG Weeknight Pasta');
+      expect(rec.sections[1]?.items[0]?.domain).toBe('themealdb.com');
+    }
   });
 });

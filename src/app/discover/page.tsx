@@ -8,6 +8,7 @@ import {
   Compass,
   ExternalLink,
   Globe,
+  Info,
   Link2,
   PackageCheck,
   RefreshCw,
@@ -24,12 +25,15 @@ import {
 } from '@/components/ui';
 import type { PantryItemRecord } from '@/domain/types';
 
+type DiscoverProviderType = 'searxng' | 'brave' | 'duckduckgo' | 'themealdb';
+
 interface DiscoverCardItem {
   title: string;
   url: string;
   normalizedUrl: string;
   domain: string;
   snippet: string;
+  imageUrl?: string;
   savedRecipeId: string | null;
 }
 
@@ -44,14 +48,29 @@ interface DiscoverApiResponse {
   mode: 'search' | 'recommendations';
   query?: string;
   category?: string | null;
-  provider?: 'searxng' | 'duckduckgo';
+  provider?: DiscoverProviderType;
   cached?: boolean;
   rateLimited?: boolean;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
   errorCode?: string;
   message?: string | null;
   items?: DiscoverCardItem[];
   sections?: DiscoverSection[];
   error?: string;
+}
+
+function formatProviderLabel(provider: DiscoverProviderType): string {
+  switch (provider) {
+    case 'searxng':
+      return 'SearXNG';
+    case 'brave':
+      return 'Brave Search';
+    case 'duckduckgo':
+      return 'DuckDuckGo';
+    case 'themealdb':
+      return 'TheMealDB Catalog';
+  }
 }
 
 const QUICK_FILTERS = [
@@ -130,34 +149,51 @@ function DiscoverSkeletonGrid({ count = 6 }: { count?: number }) {
 }
 
 function DiscoverResultCard({ item }: { item: DiscoverCardItem }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const showThumbnail = Boolean(item.imageUrl) && !imgFailed;
+
   return (
     <Card className="flex flex-col justify-between gap-4 hover:border-[#D95D39]/50 transition-colors">
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold cp-surface-muted cp-ink-muted max-w-full truncate">
-            <Globe className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{item.domain}</span>
-          </span>
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Open ${item.title} in new tab`}
-            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg hover:bg-[var(--cp-surface-muted)] cp-ink-muted shrink-0"
-          >
-            <ExternalLink className="w-4 h-4" />
-          </a>
-        </div>
-
-        <h3 className="text-base sm:text-lg font-bold cp-ink line-clamp-2 leading-snug">
-          {item.title}
-        </h3>
-
-        {item.snippet ? (
-          <p className="text-sm cp-ink-muted line-clamp-2 leading-relaxed">
-            {item.snippet}
-          </p>
+      <div className="space-y-3">
+        {showThumbnail ? (
+          <div className="aspect-[16/10] w-full overflow-hidden rounded-xl cp-surface-muted border cp-border">
+            <img
+              src={item.imageUrl}
+              alt={item.title}
+              loading="lazy"
+              onError={() => setImgFailed(true)}
+              className="w-full h-full object-cover"
+            />
+          </div>
         ) : null}
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold cp-surface-muted cp-ink-muted max-w-full truncate">
+              <Globe className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{item.domain}</span>
+            </span>
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Open ${item.title} in new tab`}
+              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg hover:bg-[var(--cp-surface-muted)] cp-ink-muted shrink-0"
+            >
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          </div>
+
+          <h3 className="text-base sm:text-lg font-bold cp-ink line-clamp-2 leading-snug">
+            {item.title}
+          </h3>
+
+          {item.snippet ? (
+            <p className="text-sm cp-ink-muted line-clamp-2 leading-relaxed">
+              {item.snippet}
+            </p>
+          ) : null}
+        </div>
       </div>
 
       <div className="pt-1">
@@ -195,10 +231,11 @@ export default function DiscoverPage() {
   const [mode, setMode] = useState<'recommendations' | 'search'>('recommendations');
   const [sections, setSections] = useState<DiscoverSection[]>([]);
   const [items, setItems] = useState<DiscoverCardItem[]>([]);
-  const [provider, setProvider] = useState<'searxng' | 'duckduckgo' | null>(null);
+  const [provider, setProvider] = useState<DiscoverProviderType | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
   const queryDiscover = useCallback(
     async (opts: {
@@ -246,6 +283,7 @@ export default function DiscoverPage() {
     ) => {
       if (!data) return;
       if (data._ok === false) {
+        setFallbackReason(null);
         setIsRateLimited(
           data._status === 429 || data.errorCode === 'rate_limited',
         );
@@ -265,6 +303,14 @@ export default function DiscoverPage() {
       }
 
       setProvider(data.provider ?? null);
+      if (data.fallbackUsed) {
+        setFallbackReason(
+          data.fallbackReason ||
+            'Web search was temporarily rate-limited; showing built-in recipe catalog results.',
+        );
+      } else {
+        setFallbackReason(null);
+      }
       if (data.rateLimited && data.message) {
         setIsRateLimited(true);
         setError(data.message);
@@ -290,6 +336,7 @@ export default function DiscoverPage() {
       setLoading(true);
       setError(null);
       setIsRateLimited(false);
+      setFallbackReason(null);
 
       try {
         const data = await queryDiscover(opts);
@@ -532,6 +579,35 @@ export default function DiscoverPage() {
         </div>
       ) : null}
 
+      {/* Non-blocking Catalog Fallback Info Banner */}
+      {!loading && !error && fallbackReason ? (
+        <div
+          role="status"
+          className="p-3.5 sm:p-4 rounded-2xl cp-surface-muted border cp-border flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-sm cp-ink">
+            <Info className="w-4 h-4 cp-accent-text shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-medium">{fallbackReason}</p>
+              <p className="text-xs cp-ink-muted">
+                Tip: Configure <code className="font-mono">SEARXNG_URL</code>{' '}
+                (or <code className="font-mono">BRAVE_SEARCH_API_KEY</code>) for
+                full web recipe search.
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleRetry}
+            className="shrink-0 self-start sm:self-center"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry Web Search
+          </Button>
+        </div>
+      ) : null}
+
       {/* Main Content */}
       {loading ? (
         <div className="space-y-4">
@@ -552,7 +628,7 @@ export default function DiscoverPage() {
               </h2>
               <p className="text-xs sm:text-sm cp-ink-muted">
                 {items.length} clean recipe {items.length === 1 ? 'link' : 'links'}
-                {provider ? ` via ${provider === 'searxng' ? 'SearXNG' : 'DuckDuckGo'}` : ''}
+                {provider ? ` via ${formatProviderLabel(provider)}` : ''}
               </p>
             </div>
 

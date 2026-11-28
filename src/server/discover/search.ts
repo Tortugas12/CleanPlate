@@ -1,3 +1,9 @@
+import {
+  getTheMealDbRecommendations,
+  resetTheMealDbCacheForTests,
+  searchTheMealDb,
+} from './themealdb';
+
 export type DiscoverCategorySlug =
   | 'gluten-free'
   | 'allergy-friendly'
@@ -8,7 +14,7 @@ export type DiscoverCategorySlug =
   | 'vegetarian'
   | 'one-pot';
 
-export type DiscoverProvider = 'searxng' | 'duckduckgo';
+export type DiscoverProvider = 'searxng' | 'brave' | 'duckduckgo' | 'themealdb';
 
 export interface DiscoverResultItem {
   title: string;
@@ -16,6 +22,7 @@ export interface DiscoverResultItem {
   normalizedUrl: string;
   domain: string;
   snippet: string;
+  imageUrl?: string;
 }
 
 export interface DiscoverSection {
@@ -31,6 +38,8 @@ export type DiscoverSearchOutcome =
       provider: DiscoverProvider;
       cached: boolean;
       items: DiscoverResultItem[];
+      fallbackUsed?: boolean;
+      fallbackReason?: string;
     }
   | {
       ok: false;
@@ -45,6 +54,8 @@ export type DiscoverRecommendationsOutcome =
       cached: boolean;
       sections: DiscoverSection[];
       rateLimited?: boolean;
+      fallbackUsed?: boolean;
+      fallbackReason?: string;
       message?: string;
     }
   | {
@@ -98,7 +109,7 @@ export const RECOMMENDATION_SHELVES: Array<{
 }> = [
   {
     id: 'weeknight-dinners',
-    title: 'Quick Weeknight Meals',
+    title: 'Weeknight & Quick Meals',
     query: 'quick easy weeknight dinner recipe',
   },
   {
@@ -155,6 +166,7 @@ const PRESET_TTL_MS = 30 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const DDG_MIN_INTERVAL_MS = 1500;
 const SEARXNG_TIMEOUT_MS = 8000;
+const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
 
 interface CacheEntry {
@@ -175,6 +187,7 @@ export function resetDiscoverCacheAndPacingForTests(): void {
   searchCache.clear();
   ddgQueue = Promise.resolve();
   lastDdgRequestAt = 0;
+  resetTheMealDbCacheForTests();
 }
 
 export function decodeHtmlEntities(raw: string): string {
@@ -283,8 +296,10 @@ function getAttrValue(attrString: string, attrName: string): string | null {
 }
 
 export function parseDuckDuckGoHtml(html: string): DiscoverResultItem[] {
-  const anchorRegex = /<a\b([^>]*\bclass\s*=\s*["'][^"']*\bresult__a\b[^"']*["'][^>]*)>([\s\S]*?)<\/a>/gi;
-  const snippetRegex = /<(?:a|div|span)\b[^>]*\bclass\s*=\s*["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
+  const anchorRegex =
+    /<a\b([^>]*\bclass\s*=\s*["'][^"']*\b(?:result__a|result-link)\b[^"']*["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  const snippetRegex =
+    /<(?:a|div|span|td)\b[^>]*\bclass\s*=\s*["'][^"']*\b(?:result__snippet|result-snippet)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span|td)>/gi;
 
   const anchors: Array<{
     index: number;
@@ -339,7 +354,12 @@ export function parseDuckDuckGoHtml(html: string): DiscoverResultItem[] {
 }
 
 export function filterAndDedupeResults(
-  rawItems: Array<{ title: string; url: string; snippet?: string }>,
+  rawItems: Array<{
+    title: string;
+    url: string;
+    snippet?: string;
+    imageUrl?: string;
+  }>,
   limit = 15,
 ): DiscoverResultItem[] {
   const seen = new Set<string>();
@@ -372,6 +392,7 @@ export function filterAndDedupeResults(
       normalizedUrl,
       domain,
       snippet,
+      ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
     });
 
     if (results.length >= limit) break;
@@ -408,6 +429,36 @@ export function mapSearxngResults(
   return filterAndDedupeResults(mapped, limit);
 }
 
+export function mapBraveResults(
+  payload: unknown,
+  limit = 15,
+): DiscoverResultItem[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const web = (payload as { web?: unknown }).web;
+  if (!web || typeof web !== 'object') return [];
+  const results = (web as { results?: unknown }).results;
+  if (!Array.isArray(results)) return [];
+
+  const mapped: Array<{ title: string; url: string; snippet: string }> = [];
+  for (const entry of results) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as {
+      title?: unknown;
+      url?: unknown;
+      description?: unknown;
+    };
+    if (typeof row.title === 'string' && typeof row.url === 'string') {
+      mapped.push({
+        title: row.title,
+        url: row.url,
+        snippet: typeof row.description === 'string' ? row.description : '',
+      });
+    }
+  }
+
+  return filterAndDedupeResults(mapped, limit);
+}
+
 function getCachedEntry(key: string): CacheEntry | null {
   const entry = searchCache.get(key);
   if (!entry) return null;
@@ -415,7 +466,6 @@ function getCachedEntry(key: string): CacheEntry | null {
     searchCache.delete(key);
     return null;
   }
-  // Refresh LRU ordering
   searchCache.delete(key);
   searchCache.set(key, entry);
   return entry;
@@ -465,6 +515,12 @@ async function querySearxng(
       signal: AbortSignal.timeout(SEARXNG_TIMEOUT_MS),
       cache: 'no-store',
     });
+    if (res.status === 403) {
+      console.warn(
+        '[discover] SearXNG returned HTTP 403; ensure "json" is enabled under search.formats in SearXNG settings.yml; falling back',
+      );
+      return null;
+    }
     if (!res.ok) {
       console.warn(`[discover] SearXNG returned HTTP ${res.status}; falling back`);
       return null;
@@ -473,11 +529,52 @@ async function querySearxng(
     return mapSearxngResults(json, limit);
   } catch (err) {
     console.warn(
-      `[discover] SearXNG failed (${err instanceof Error ? err.message : String(err)}); falling back to DuckDuckGo`,
+      `[discover] SearXNG failed (${err instanceof Error ? err.message : String(err)}); falling back`,
     );
     return null;
   }
 }
+
+async function queryBraveSearch(
+  apiKey: string,
+  effectiveQuery: string,
+  limit: number,
+  fetchFn: typeof fetch,
+): Promise<DiscoverResultItem[] | null> {
+  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(effectiveQuery)}&count=12`;
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        'X-Subscription-Token': apiKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(BRAVE_TIMEOUT_MS),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      console.warn(
+        `[discover] Brave Search returned HTTP ${res.status}; falling back`,
+      );
+      return null;
+    }
+    const json: unknown = await res.json();
+    return mapBraveResults(json, limit);
+  } catch (err) {
+    console.warn(
+      `[discover] Brave Search failed (${err instanceof Error ? err.message : String(err)}); falling back`,
+    );
+    return null;
+  }
+}
+
+const DDG_HEADERS = {
+  'Content-Type': 'application/x-www-form-urlencoded',
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
 
 async function queryDuckDuckGo(
   effectiveQuery: string,
@@ -488,70 +585,63 @@ async function queryDuckDuckGo(
   | { ok: false; errorCode: 'rate_limited' | 'upstream_error'; message: string }
 > {
   return withDuckDuckGoPacing(async () => {
-    const maxAttempts = 3; // initial + 2 retries
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        const res = await fetchFn('https://html.duckduckgo.com/html/', {
+    try {
+      const body = new URLSearchParams({ q: effectiveQuery }).toString();
+      const htmlRes = await fetchFn('https://html.duckduckgo.com/html/', {
+        method: 'POST',
+        headers: DDG_HEADERS,
+        body,
+        signal: AbortSignal.timeout(DDG_TIMEOUT_MS),
+        cache: 'no-store',
+      });
+
+      if (htmlRes.status === 202 || htmlRes.status === 429) {
+        // Single fallback attempt against DuckDuckGo Lite
+        const liteRes = await fetchFn('https://lite.duckduckgo.com/lite/', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            Accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-          },
-          body: new URLSearchParams({ q: effectiveQuery }).toString(),
+          headers: DDG_HEADERS,
+          body,
           signal: AbortSignal.timeout(DDG_TIMEOUT_MS),
           cache: 'no-store',
         });
 
-        if (res.status === 202 || res.status === 429) {
-          if (attempt < maxAttempts - 1) {
-            const baseDelay = 1500 * Math.pow(2, attempt);
-            const jitter = Math.floor(Math.random() * 400);
-            await sleep(baseDelay + jitter);
-            lastDdgRequestAt = Date.now();
-            continue;
+        if (liteRes.ok && liteRes.status !== 202) {
+          const liteHtml = await liteRes.text();
+          const liteItems = parseDuckDuckGoHtml(liteHtml).slice(0, limit);
+          if (liteItems.length > 0) {
+            return { ok: true, items: liteItems };
           }
-          return {
-            ok: false,
-            errorCode: 'rate_limited',
-            message:
-              'Web search is temporarily rate-limited. Please wait a few seconds and try again, or paste a recipe URL directly in Import.',
-          };
         }
 
-        if (!res.ok) {
-          return {
-            ok: false,
-            errorCode: 'upstream_error',
-            message: `Search provider returned HTTP ${res.status}.`,
-          };
-        }
-
-        const html = await res.text();
-        const items = parseDuckDuckGoHtml(html).slice(0, limit);
-        return { ok: true, items };
-      } catch (err) {
-        if (attempt === maxAttempts - 1) {
-          return {
-            ok: false,
-            errorCode: 'upstream_error',
-            message:
-              err instanceof Error
-                ? `Search request failed: ${err.message}`
-                : 'Search request failed.',
-          };
-        }
+        return {
+          ok: false,
+          errorCode: 'rate_limited',
+          message:
+            'Web search is temporarily rate-limited. Please wait a few seconds and try again, or paste a recipe URL directly in Import.',
+        };
       }
-    }
 
-    return {
-      ok: false,
-      errorCode: 'rate_limited',
-      message: 'Web search is temporarily rate-limited.',
-    };
+      if (!htmlRes.ok) {
+        return {
+          ok: false,
+          errorCode: 'upstream_error',
+          message: `Search provider returned HTTP ${htmlRes.status}.`,
+        };
+      }
+
+      const html = await htmlRes.text();
+      const items = parseDuckDuckGoHtml(html).slice(0, limit);
+      return { ok: true, items };
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'upstream_error',
+        message:
+          err instanceof Error
+            ? `Search request failed: ${err.message}`
+            : 'Search request failed.',
+      };
+    }
   });
 }
 
@@ -589,7 +679,9 @@ export async function searchRecipes(options: {
   const fetchFn = options.fetchFn ?? fetch;
   const ttlMs = options.isPreset ? PRESET_TTL_MS : SEARCH_TTL_MS;
   const searxngUrl = process.env.SEARXNG_URL?.trim();
+  const braveApiKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
 
+  // 1. SearXNG
   if (searxngUrl) {
     const searxItems = await querySearxng(
       searxngUrl,
@@ -612,23 +704,67 @@ export async function searchRecipes(options: {
     }
   }
 
-  const ddgResult = await queryDuckDuckGo(effectiveQuery, limit, fetchFn);
-  if (!ddgResult.ok) {
-    return ddgResult;
+  // 2. Brave Search API (optional)
+  if (braveApiKey) {
+    const braveItems = await queryBraveSearch(
+      braveApiKey,
+      effectiveQuery,
+      limit,
+      fetchFn,
+    );
+    if (braveItems !== null) {
+      setCachedEntry(cacheKey, {
+        items: braveItems,
+        provider: 'brave',
+        expiresAt: Date.now() + ttlMs,
+      });
+      return {
+        ok: true,
+        provider: 'brave',
+        cached: false,
+        items: braveItems,
+      };
+    }
   }
 
-  setCachedEntry(cacheKey, {
-    items: ddgResult.items,
-    provider: 'duckduckgo',
-    expiresAt: Date.now() + ttlMs,
-  });
+  // 3. DuckDuckGo (HTML + Lite fallback)
+  const ddgResult = await queryDuckDuckGo(effectiveQuery, limit, fetchFn);
+  if (ddgResult.ok) {
+    setCachedEntry(cacheKey, {
+      items: ddgResult.items,
+      provider: 'duckduckgo',
+      expiresAt: Date.now() + ttlMs,
+    });
 
-  return {
-    ok: true,
-    provider: 'duckduckgo',
-    cached: false,
-    items: ddgResult.items,
-  };
+    return {
+      ok: true,
+      provider: 'duckduckgo',
+      cached: false,
+      items: ddgResult.items,
+    };
+  }
+
+  // 4. TheMealDB automatic fallback when web search tiers are rate-limited or unavailable
+  try {
+    const mealDbItems = await searchTheMealDb(options.query, limit, fetchFn);
+    return {
+      ok: true,
+      provider: 'themealdb',
+      cached: false,
+      items: mealDbItems,
+      fallbackUsed: true,
+      fallbackReason:
+        ddgResult.errorCode === 'rate_limited'
+          ? 'Web search was temporarily rate-limited; showing built-in recipe catalog results.'
+          : 'Web search is temporarily unavailable; showing built-in recipe catalog results.',
+    };
+  } catch (err) {
+    console.warn(
+      '[discover] TheMealDB fallback failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return ddgResult;
+  }
 }
 
 export async function getDiscoverRecommendations(options?: {
@@ -637,62 +773,156 @@ export async function getDiscoverRecommendations(options?: {
   fetchFn?: typeof fetch;
 }): Promise<DiscoverRecommendationsOutcome> {
   const perSectionLimit = options?.perSectionLimit ?? 5;
+  const fetchFn = options?.fetchFn ?? fetch;
+  const searxngUrl = process.env.SEARXNG_URL?.trim();
+  const braveApiKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
+
+  // Zero-config default: populate directly from TheMealDB without firing 4 cold DuckDuckGo requests
+  if (!searxngUrl && !braveApiKey) {
+    try {
+      const mealDbRec = await getTheMealDbRecommendations({
+        refresh: options?.refresh,
+        perSectionLimit,
+        fetchFn,
+      });
+      const nonEmpty = mealDbRec.sections.some((s) => s.items.length > 0);
+      if (!nonEmpty) {
+        return {
+          ok: false,
+          errorCode: 'upstream_error',
+          message: 'Could not load recipe recommendations right now.',
+        };
+      }
+      return {
+        ok: true,
+        provider: 'themealdb',
+        cached: mealDbRec.cached,
+        sections: mealDbRec.sections,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'upstream_error',
+        message:
+          err instanceof Error
+            ? `Could not load recipe recommendations: ${err.message}`
+            : 'Could not load recipe recommendations right now.',
+      };
+    }
+  }
+
+  // Configured web provider path (SearXNG / Brave) with per-shelf TheMealDB fallback
   const sections: DiscoverSection[] = [];
-  let provider: DiscoverProvider = process.env.SEARXNG_URL?.trim()
-    ? 'searxng'
-    : 'duckduckgo';
+  let provider: DiscoverProvider = searxngUrl ? 'searxng' : 'brave';
   let allCached = true;
-  let rateLimited = false;
-  let lastErrorMessage: string | undefined;
+  let fallbackUsed = false;
 
-  // Fetch shelves sequentially so DuckDuckGo is never burst-queried
   for (const shelf of RECOMMENDATION_SHELVES) {
-    const outcome = await searchRecipes({
-      query: shelf.query,
-      isPreset: true,
-      refresh: options?.refresh,
-      limit: perSectionLimit,
-      fetchFn: options?.fetchFn,
-    });
+    const effectiveQuery = buildRecipeSearchQuery(shelf.query);
+    const cacheKey = `preset:${effectiveQuery.toLowerCase()}:${perSectionLimit}`;
 
-    if (outcome.ok) {
-      provider = outcome.provider;
-      if (!outcome.cached) allCached = false;
+    if (!options?.refresh) {
+      const cached = getCachedEntry(cacheKey);
+      if (cached) {
+        provider = cached.provider;
+        sections.push({
+          id: shelf.id,
+          title: shelf.title,
+          query: shelf.query,
+          items: cached.items,
+        });
+        continue;
+      }
+    }
+
+    allCached = false;
+    let shelfItems: DiscoverResultItem[] | null = null;
+    let shelfProvider: DiscoverProvider | null = null;
+
+    if (searxngUrl) {
+      const items = await querySearxng(
+        searxngUrl,
+        effectiveQuery,
+        perSectionLimit,
+        fetchFn,
+      );
+      if (items !== null) {
+        shelfItems = items;
+        shelfProvider = 'searxng';
+      }
+    }
+
+    if (shelfItems === null && braveApiKey) {
+      const items = await queryBraveSearch(
+        braveApiKey,
+        effectiveQuery,
+        perSectionLimit,
+        fetchFn,
+      );
+      if (items !== null) {
+        shelfItems = items;
+        shelfProvider = 'brave';
+      }
+    }
+
+    if (shelfItems !== null && shelfProvider) {
+      provider = shelfProvider;
+      setCachedEntry(cacheKey, {
+        items: shelfItems,
+        provider: shelfProvider,
+        expiresAt: Date.now() + PRESET_TTL_MS,
+      });
       sections.push({
         id: shelf.id,
         title: shelf.title,
         query: shelf.query,
-        items: outcome.items,
+        items: shelfItems,
       });
-    } else {
-      allCached = false;
-      lastErrorMessage = outcome.message;
-      if (outcome.errorCode === 'rate_limited') {
-        rateLimited = true;
-        break;
-      }
+      continue;
+    }
+
+    // Fall back per shelf to TheMealDB rather than hitting DuckDuckGo 4 times
+    try {
+      const mealDbItems = await searchTheMealDb(
+        shelf.query,
+        perSectionLimit,
+        fetchFn,
+      );
+      fallbackUsed = true;
+      sections.push({
+        id: shelf.id,
+        title: shelf.title,
+        query: shelf.query,
+        items: mealDbItems,
+      });
+    } catch (err) {
+      console.warn(
+        `[discover] Shelf "${shelf.title}" fallback failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 
   if (sections.length === 0) {
     return {
       ok: false,
-      errorCode: rateLimited ? 'rate_limited' : 'upstream_error',
-      message:
-        lastErrorMessage ||
-        'Could not load recipe recommendations right now.',
+      errorCode: 'upstream_error',
+      message: 'Could not load recipe recommendations right now.',
     };
   }
 
   return {
     ok: true,
-    provider,
+    provider: fallbackUsed && sections.every((s) => s.items.every((i) => i.domain === 'themealdb.com'))
+      ? 'themealdb'
+      : provider,
     cached: allCached,
     sections,
-    ...(rateLimited
+    ...(fallbackUsed
       ? {
-          rateLimited: true,
-          message: lastErrorMessage,
+          fallbackUsed: true,
+          fallbackReason:
+            'Configured web search was unavailable; showing built-in recipe catalog results.',
         }
       : {}),
   };

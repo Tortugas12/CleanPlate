@@ -19,7 +19,7 @@ import type { ExtractedRecipeDraft } from '@/domain/jsonld';
 
 interface ExtractApiResponse {
   status?: 'ok' | 'needs_manual_text';
-  extractor?: 'jsonld' | 'ollama' | 'ytdlp+ollama';
+  extractor?: 'jsonld' | 'ollama' | 'ytdlp+ollama' | 'themealdb';
   sourceType?: SourceType;
   sourceUrl?: string | null;
   recipe?: ExtractedRecipeDraft;
@@ -127,9 +127,11 @@ function ImportPageContent() {
           setExtractorBadge(
             data.extractor === 'jsonld'
               ? 'Extracted cleanly via JSON-LD'
-              : data.extractor === 'ytdlp+ollama'
-                ? 'Extracted via Video Transcript + Local AI'
-                : 'Extracted via Local Ollama AI',
+              : data.extractor === 'themealdb'
+                ? 'Imported cleanly from TheMealDB'
+                : data.extractor === 'ytdlp+ollama'
+                  ? 'Extracted via Video Transcript + Local AI'
+                  : 'Extracted via Local Ollama AI',
           );
         }
       } catch {

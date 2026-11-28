@@ -6,16 +6,20 @@ import {
   type ExtractedRecipeDraft,
 } from '@/domain/jsonld';
 import type { SourceType } from '@/domain/types';
+import { lookupTheMealDbById } from '@/server/discover/themealdb';
 import {
   extractRecipeWithOllama,
   OLLAMA_MAX_INPUT_CHARS,
 } from './ollama';
 import { extractVideoTextWithYtDlp } from './ytdlp';
 
+const THEMEALDB_URL_REGEX =
+  /^https?:\/\/(?:www\.)?themealdb\.com\/meal\/(\d+)(?:[/?#-].*)?$/i;
+
 export type ExtractionResult =
   | {
       status: 'ok';
-      extractor: 'jsonld' | 'ollama' | 'ytdlp+ollama';
+      extractor: 'jsonld' | 'ollama' | 'ytdlp+ollama' | 'themealdb';
       sourceType: SourceType;
       sourceUrl: string | null;
       recipe: ExtractedRecipeDraft;
@@ -136,6 +140,7 @@ function extractOgImage(html: string): string | null {
 export async function runExtractionPipeline(input: {
   url?: string;
   rawText?: string;
+  fetchFn?: typeof fetch;
 }): Promise<ExtractionResult> {
   // 1. Raw text / pasted caption directly to Ollama
   if (input.rawText && input.rawText.trim().length > 0) {
@@ -153,7 +158,33 @@ export async function runExtractionPipeline(input: {
     throw new Error('Provide either a recipe URL or recipe text');
   }
 
-  const safeUrl = await assertSafePublicUrl(input.url.trim());
+  const trimmedUrl = input.url.trim();
+  const mealDbMatch = THEMEALDB_URL_REGEX.exec(trimmedUrl);
+  if (mealDbMatch?.[1]) {
+    const idMeal = mealDbMatch[1];
+    const extracted = await lookupTheMealDbById(
+      idMeal,
+      input.fetchFn ?? fetch,
+    );
+    if (!extracted) {
+      return {
+        status: 'needs_manual_text',
+        sourceType: 'web',
+        sourceUrl: `https://www.themealdb.com/meal/${idMeal}`,
+        message:
+          'Could not find that recipe in TheMealDB. Paste the recipe text below instead.',
+      };
+    }
+    return {
+      status: 'ok',
+      extractor: 'themealdb',
+      sourceType: 'web',
+      sourceUrl: extracted.sourceUrl,
+      recipe: extracted.recipe,
+    };
+  }
+
+  const safeUrl = await assertSafePublicUrl(trimmedUrl);
   const sourceType = detectSourceType(safeUrl);
 
   // 2. Video platforms (YouTube / TikTok / Instagram) -> yt-dlp -> Ollama
