@@ -1,7 +1,20 @@
 'use client';
 
 import React, { useState } from 'react';
-import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  WheatOff,
+} from 'lucide-react';
+import {
+  convertRecipeToGlutenFree,
+  type GlutenFreeChange,
+} from '@/domain/glutenFree';
 import {
   AISLE_CATEGORIES,
   type Ingredient,
@@ -32,6 +45,19 @@ interface RecipeFormProps {
   submitLabel?: string;
   onSubmit: (payload: RecipeInput) => Promise<void>;
   onCancel?: () => void;
+}
+
+interface GlutenFreeSnapshot {
+  ingredients: Ingredient[];
+  steps: RecipeStep[];
+  tagsText: string;
+  notes: string;
+}
+
+interface GlutenFreeSummaryState {
+  changes: GlutenFreeChange[];
+  alreadyGlutenFree: boolean;
+  aiRefined: boolean;
 }
 
 function makeEmptyIngredient(): Ingredient {
@@ -91,6 +117,136 @@ export function RecipeForm({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [gfSnapshot, setGfSnapshot] = useState<GlutenFreeSnapshot | null>(null);
+  const [gfSummary, setGfSummary] = useState<GlutenFreeSummaryState | null>(null);
+  const [gfRefining, setGfRefining] = useState(false);
+  const [gfAiNotice, setGfAiNotice] = useState<string | null>(null);
+
+  function handleConvertGlutenFree() {
+    setGfAiNotice(null);
+    const currentTags = tagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    const snapshot: GlutenFreeSnapshot = {
+      ingredients: ingredients.map((ing) => ({ ...ing })),
+      steps: steps.map((step) => ({ ...step })),
+      tagsText,
+      notes,
+    };
+
+    const converted = convertRecipeToGlutenFree({
+      ingredients,
+      steps,
+      tags: currentTags,
+    });
+
+    if (!converted.alreadyGlutenFree) {
+      setGfSnapshot(snapshot);
+      setIngredients(converted.ingredients);
+      setSteps(converted.steps);
+      setTagsText(converted.tags.join(', '));
+    } else {
+      setGfSnapshot(null);
+    }
+
+    setGfSummary({
+      changes: converted.changes,
+      alreadyGlutenFree: converted.alreadyGlutenFree,
+      aiRefined: false,
+    });
+  }
+
+  function handleUndoGlutenFree() {
+    if (!gfSnapshot) return;
+    setIngredients(gfSnapshot.ingredients);
+    setSteps(gfSnapshot.steps);
+    setTagsText(gfSnapshot.tagsText);
+    setNotes(gfSnapshot.notes);
+    setGfSnapshot(null);
+    setGfSummary(null);
+    setGfAiNotice(null);
+  }
+
+  async function handleAiRefineGlutenFree() {
+    if (!gfSummary) return;
+    const validSteps = steps.map((s) => s.text.trim()).filter(Boolean);
+    const validIngredients = ingredients
+      .filter((i) => i.name.trim().length > 0)
+      .map((i) => ({
+        quantity: i.quantity,
+        unit: i.unit,
+        name: i.name.trim(),
+        notes: i.notes,
+      }));
+
+    if (validSteps.length === 0 || validIngredients.length === 0) {
+      setGfAiNotice('Add at least one ingredient and step before refining.');
+      return;
+    }
+
+    setGfRefining(true);
+    setGfAiNotice(null);
+
+    try {
+      const res = await fetch('/api/extract/gluten-free', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: title.trim() || 'Untitled Recipe',
+          ingredients: validIngredients,
+          steps: validSteps,
+          changes: gfSummary.changes,
+        }),
+      });
+
+      if (res.status === 401) {
+        setGfAiNotice('Please sign in again to use local AI step refinement.');
+        return;
+      }
+
+      const data = (await res.json()) as {
+        steps?: string[];
+        notes?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.steps || data.steps.length === 0) {
+        setGfAiNotice(
+          data.error ||
+            'Local AI is unavailable right now — your instant gluten-free swaps are still applied.',
+        );
+        return;
+      }
+
+      setSteps((prev) =>
+        data.steps!.map((text, idx) => ({
+          id: prev[idx]?.id || `step-${idx + 1}`,
+          order: idx + 1,
+          text,
+        })),
+      );
+
+      if (data.notes) {
+        const gfNote = data.notes.trim();
+        if (gfNote && !notes.includes(gfNote)) {
+          setNotes((prev) =>
+            prev.trim() ? `${prev.trim()}\n\nGluten-Free Tip: ${gfNote}` : `Gluten-Free Tip: ${gfNote}`,
+          );
+        }
+      }
+
+      setGfSummary((prev) => (prev ? { ...prev, aiRefined: true } : prev));
+    } catch {
+      setGfAiNotice(
+        'Could not reach local AI — your instant gluten-free swaps are still applied.',
+      );
+    } finally {
+      setGfRefining(false);
+    }
+  }
 
   function updateIngredient(idx: number, patch: Partial<Ingredient>) {
     setIngredients((prev) =>
@@ -206,6 +362,102 @@ export function RecipeForm({
       {error ? (
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
       ) : null}
+
+      {/* Dietary & Recipe Toolbar */}
+      <Card className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-bold cp-ink">Dietary Adaptation</p>
+            <p className="text-xs sm:text-sm cp-ink-muted">
+              Instantly swap common wheat &amp; gluten ingredients to 1:1
+              gluten-free equivalents.
+            </p>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleConvertGlutenFree}
+            disabled={gfRefining || saving}
+          >
+            <WheatOff className="w-4 h-4 cp-accent-text" />
+            Convert to Gluten-Free
+          </Button>
+        </div>
+
+        {gfSummary ? (
+          <div className="p-3.5 sm:p-4 rounded-xl cp-surface-muted border cp-border space-y-3">
+            {gfSummary.alreadyGlutenFree ? (
+              <p className="text-sm font-medium cp-ink">
+                No common gluten ingredients detected — this recipe already looks
+                gluten-free.
+              </p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-bold cp-ink">
+                    Applied {gfSummary.changes.length} gluten-free{' '}
+                    {gfSummary.changes.length === 1 ? 'swap' : 'swaps'}
+                    {gfSummary.aiRefined ? ' · Steps AI-refined' : ''}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleAiRefineGlutenFree()}
+                      disabled={gfRefining || saving}
+                    >
+                      {gfRefining ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Refining Steps…
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-4 h-4 cp-accent-text" />
+                          AI Refine Steps
+                        </>
+                      )}
+                    </Button>
+                    {gfSnapshot ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={handleUndoGlutenFree}
+                        disabled={gfRefining || saving}
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        Undo
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <ul className="space-y-1 text-xs sm:text-sm cp-ink">
+                  {gfSummary.changes.map((change, idx) => (
+                    <li key={`${change.original}-${idx}`}>
+                      <span className="line-through cp-ink-muted">
+                        {change.original}
+                      </span>{' '}
+                      → <span className="font-semibold">{change.replacement}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            {gfAiNotice ? (
+              <p className="text-xs sm:text-sm font-medium cp-accent-text">
+                {gfAiNotice}
+              </p>
+            ) : null}
+
+            <p className="text-xs cp-ink-muted">
+              Double-check packaged sauces, broths, and oats for certified
+              gluten-free labels.
+            </p>
+          </div>
+        ) : null}
+      </Card>
 
       <Card className="space-y-4">
         <h2 className="text-lg font-bold cp-ink">Recipe Basics</h2>

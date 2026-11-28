@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { useRouter } from 'next/navigation';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   ClipboardPaste,
   FileText,
@@ -9,7 +9,7 @@ import {
   Loader2,
   Sparkles,
 } from 'lucide-react';
-import { Button, Card, ErrorBanner } from '@/components/ui';
+import { Button, Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
 import {
   RecipeForm,
   type RecipeFormInitialValues,
@@ -27,9 +27,23 @@ interface ExtractApiResponse {
   error?: string;
 }
 
-export default function ImportPage() {
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function ImportPageContent() {
   const router = useRouter();
-  const [url, setUrl] = useState('');
+  const searchParams = useSearchParams();
+  const initialQueryUrl = searchParams.get('url')?.trim() ?? '';
+
+  const [url, setUrl] = useState(
+    isValidHttpUrl(initialQueryUrl) ? initialQueryUrl : '',
+  );
   const [rawText, setRawText] = useState('');
   const [showRawDrawer, setShowRawDrawer] = useState(false);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
@@ -38,6 +52,7 @@ export default function ImportPage() {
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<RecipeFormInitialValues | null>(null);
   const [extractorBadge, setExtractorBadge] = useState<string | null>(null);
+  const autoExtractTriggeredRef = useRef(false);
 
   async function pasteFromClipboard() {
     try {
@@ -55,74 +70,89 @@ export default function ImportPage() {
     }
   }
 
-  async function runExtract(payload: { url?: string; rawText?: string }) {
-    setError(null);
-    setFallbackNotice(null);
-    setExtracting(true);
-    setStatusMessage(
-      payload.rawText
-        ? 'Extracting recipe with local Ollama AI…'
-        : 'Fetching link & stripping fluff…',
-    );
+  const runExtract = useCallback(
+    async (payload: { url?: string; rawText?: string }) => {
+      setError(null);
+      setFallbackNotice(null);
+      setExtracting(true);
+      setStatusMessage(
+        payload.rawText
+          ? 'Extracting recipe with local Ollama AI…'
+          : 'Fetching link & stripping fluff…',
+      );
 
-    try {
-      const res = await fetch('/api/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (res.status === 401) {
-        router.push('/login');
-        return;
-      }
-
-      const data = (await res.json()) as ExtractApiResponse;
-      if (!res.ok) {
-        setError(data.error || 'Could not extract recipe from that source.');
-        return;
-      }
-
-      if (data.status === 'needs_manual_text') {
-        setFallbackNotice(
-          data.message ||
-            'Automatic reading was blocked. Paste the video caption or recipe text below.',
-        );
-        setShowRawDrawer(true);
-        return;
-      }
-
-      if (data.status === 'ok' && data.recipe) {
-        setDraft({
-          title: data.recipe.title,
-          sourceUrl: data.sourceUrl || '',
-          sourceType: data.sourceType || 'web',
-          imagePath: null,
-          remoteImageUrl: data.recipe.remoteImageUrl,
-          servings: data.recipe.servings,
-          prepMinutes: data.recipe.prepMinutes,
-          cookMinutes: data.recipe.cookMinutes,
-          ingredients: data.recipe.ingredients,
-          steps: data.recipe.steps,
-          tags: data.recipe.tags,
-          isFavorite: false,
-          notes: data.recipe.notes || '',
+      try {
+        const res = await fetch('/api/extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
         });
-        setExtractorBadge(
-          data.extractor === 'jsonld'
-            ? 'Extracted cleanly via JSON-LD'
-            : data.extractor === 'ytdlp+ollama'
-              ? 'Extracted via Video Transcript + Local AI'
-              : 'Extracted via Local Ollama AI',
-        );
+
+        if (res.status === 401) {
+          router.push('/login');
+          return;
+        }
+
+        const data = (await res.json()) as ExtractApiResponse;
+        if (!res.ok) {
+          setError(data.error || 'Could not extract recipe from that source.');
+          return;
+        }
+
+        if (data.status === 'needs_manual_text') {
+          setFallbackNotice(
+            data.message ||
+              'Automatic reading was blocked. Paste the video caption or recipe text below.',
+          );
+          setShowRawDrawer(true);
+          return;
+        }
+
+        if (data.status === 'ok' && data.recipe) {
+          setDraft({
+            title: data.recipe.title,
+            sourceUrl: data.sourceUrl || '',
+            sourceType: data.sourceType || 'web',
+            imagePath: null,
+            remoteImageUrl: data.recipe.remoteImageUrl,
+            servings: data.recipe.servings,
+            prepMinutes: data.recipe.prepMinutes,
+            cookMinutes: data.recipe.cookMinutes,
+            ingredients: data.recipe.ingredients,
+            steps: data.recipe.steps,
+            tags: data.recipe.tags,
+            isFavorite: false,
+            notes: data.recipe.notes || '',
+          });
+          setExtractorBadge(
+            data.extractor === 'jsonld'
+              ? 'Extracted cleanly via JSON-LD'
+              : data.extractor === 'ytdlp+ollama'
+                ? 'Extracted via Video Transcript + Local AI'
+                : 'Extracted via Local Ollama AI',
+          );
+        }
+      } catch {
+        setError('Network error while contacting the CleanPlate server.');
+      } finally {
+        setExtracting(false);
+        setStatusMessage(null);
       }
-    } catch {
-      setError('Network error while contacting the CleanPlate server.');
-    } finally {
-      setExtracting(false);
-      setStatusMessage(null);
+    },
+    [router],
+  );
+
+  useEffect(() => {
+    if (
+      !autoExtractTriggeredRef.current &&
+      initialQueryUrl &&
+      isValidHttpUrl(initialQueryUrl)
+    ) {
+      autoExtractTriggeredRef.current = true;
+      setUrl(initialQueryUrl);
+      void runExtract({ url: initialQueryUrl });
     }
-  }
+  }, [initialQueryUrl, runExtract]);
 
   async function handleSaveDraft(payload: RecipeInput) {
     const res = await fetch('/api/recipes', {
@@ -305,5 +335,13 @@ export default function ImportPage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function ImportPage() {
+  return (
+    <Suspense fallback={<LoadingSkeleton rows={3} />}>
+      <ImportPageContent />
+    </Suspense>
   );
 }

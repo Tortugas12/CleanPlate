@@ -12,7 +12,7 @@ async function checkOllama(): Promise<{
     /\/+$/,
     '',
   );
-  const targetModel = process.env.OLLAMA_MODEL || 'qwen3.5:4b';
+  const targetModel = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
 
   try {
     const res = await fetch(`${baseUrl}/api/tags`, {

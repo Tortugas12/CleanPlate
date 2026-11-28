@@ -22,3 +22,7 @@ npm-debug.log*
 coverage/
 *.tsbuildinfo
 next-env.d.ts
+
+# Modification plans
+*_modifications_rev_*.md
+*_Modifications_Rev_*.md

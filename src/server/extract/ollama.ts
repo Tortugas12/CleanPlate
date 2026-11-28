@@ -82,7 +82,7 @@ const ollamaResponseSchema = z.object({
   notes: z.string().trim().max(2000).nullable().optional().default(null),
 });
 
-interface OllamaChatMessage {
+export interface OllamaChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
@@ -94,11 +94,15 @@ interface OllamaChatResponse {
   eval_count?: number;
 }
 
-async function callOllamaChat(messages: OllamaChatMessage[]): Promise<string> {
+export async function callOllamaChat(
+  messages: OllamaChatMessage[],
+  formatSchema: Record<string, unknown> = RECIPE_JSON_SCHEMA,
+  timeoutMs: number = OLLAMA_TIMEOUT_MS,
+): Promise<string> {
   const baseUrl = (
     process.env.OLLAMA_BASE_URL || 'http://cleanplate-ollama:11434'
   ).replace(/\/+$/, '');
-  const model = process.env.OLLAMA_MODEL || 'qwen3.5:4b';
+  const model = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
   const startedAt = Date.now();
 
   let res: Response;
@@ -113,9 +117,9 @@ async function callOllamaChat(messages: OllamaChatMessage[]): Promise<string> {
         keep_alive: '15m',
         options: { temperature: 0, num_ctx: 4096 },
         messages,
-        format: RECIPE_JSON_SCHEMA,
+        format: formatSchema,
       }),
-      signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     const elapsedMs = Date.now() - startedAt;
@@ -129,7 +133,7 @@ async function callOllamaChat(messages: OllamaChatMessage[]): Promise<string> {
     });
     if (isTimeout) {
       throw new Error(
-        `Local Ollama AI timed out after ${Math.round(OLLAMA_TIMEOUT_MS / 1000)}s while running "${model}".`,
+        `Local Ollama AI timed out after ${Math.round(timeoutMs / 1000)}s while running "${model}".`,
       );
     }
     throw new Error(

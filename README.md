@@ -8,7 +8,9 @@ No cloud subscriptions, no life-story recipe blog fluff, and built for both phon
 
 ## Key Features
 
-- **Hybrid Local Recipe Import:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, or raw text. CleanPlate tries deterministic `JSON-LD` parsing first, uses bundled `yt-dlp` to grab video descriptions & auto-captions locally, and uses your local **Ollama** model (`qwen3.5:4b`) with constrained JSON Schema outputs to strip fluff into structured ingredients & steps.
+- **Discover Recipes Tab:** Search the web for recipes with zero-config DuckDuckGo HTML fallback or an optional self-hosted SearXNG instance (`SEARXNG_URL`), browse curated category shelves (*Quick Weeknight Meals*, *Gluten-Free Favorites*, *Allergy-Friendly Meals*, *Easy Desserts*), trigger **Use My Pantry** recipe discovery, detect already-saved recipes, and send any result straight into **Import & Preview**.
+- **Hybrid Local Recipe Import:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, or raw text. CleanPlate tries deterministic `JSON-LD` parsing first, uses bundled `yt-dlp` to grab video descriptions & auto-captions locally, and uses your local **Ollama** model (`qwen2.5:3b`) with constrained JSON Schema outputs to strip fluff into structured ingredients & steps.
+- **Convert to Gluten-Free Preview Converter:** Instantly swap common gluten-containing ingredients (flours, pastas, soy sauce, breadcrumbs, oats, beer, and grains) to 1:1 gluten-free alternatives with inline swap summaries, one-click **Undo**, `gluten-free` auto-tagging, and optional local Ollama **AI Refine Steps** adjustment.
 - **Shared Household Sync:** Local email/password accounts (`scrypt` + signed HTTP-only cookies) with 6-character household invite codes and live multi-device SSE sync (`/api/events`).
 - **At-Home Pantry Cross-Referencing:** Track ingredients you have at home; every recipe card and detail page automatically shows green Pantry badges and `"Can Make Now"` coverage.
 - **Distraction-Free Cook Mode:**
@@ -56,7 +58,7 @@ Install **Ollama** (`ollama/ollama:latest`):
   Ollama's official Docker image bundles Vulkan support and automatically accelerates inference when `/dev/dri` is mounted.
 - Pull the default lightweight model once the container starts:
   ```bash
-  docker exec -it cleanplate-ollama ollama pull qwen3.5:4b
+  docker exec -it cleanplate-ollama ollama pull qwen2.5:3b
   ```
   *(You can swap `OLLAMA_MODEL` to any model you prefer, such as `gemma4:e4b` or `phi4-mini`.)*
 
@@ -74,7 +76,8 @@ Use `unraid/cleanplate.xml` in this repository (or add `https://raw.githubuserco
   - `DB_PASSWORD=<same password from step 2>`
   - `DB_NAME=cleanplate`
   - `OLLAMA_BASE_URL=http://cleanplate-ollama:11434`
-  - `OLLAMA_MODEL=qwen3.5:4b`
+  - `OLLAMA_MODEL=qwen2.5:3b`
+  - `SEARXNG_URL=` *(optional: point to a self-hosted SearXNG container for Discover web search; leave blank to use DuckDuckGo HTML)*
   - `SESSION_SECRET=<generate with: openssl rand -hex 32>`
   - `PUID=99`, `PGID=100`
 

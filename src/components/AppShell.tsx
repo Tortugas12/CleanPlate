@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 import {
   BookOpen,
   CalendarDays,
+  Compass,
   Link2,
   PackageCheck,
   Settings,
@@ -16,6 +17,7 @@ import {
 
 const NAV_ITEMS = [
   { href: '/', label: 'Recipes', icon: BookOpen, mobile: true },
+  { href: '/discover', label: 'Discover', icon: Compass, mobile: true },
   { href: '/pantry', label: 'Pantry', icon: PackageCheck, mobile: true },
   { href: '/meal-plan', label: 'Meal Plan', icon: CalendarDays, mobile: true },
   { href: '/groceries', label: 'Groceries', icon: ShoppingCart, mobile: true },
@@ -150,7 +152,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-30 cp-surface border-t cp-border pb-safe"
       >
-        <div className="grid grid-cols-4 h-16">
+        <div className="grid grid-cols-5 h-16">
           {NAV_ITEMS.filter((i) => i.mobile).map((item) => {
             const Icon = item.icon;
             const active =
@@ -161,12 +163,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex flex-col items-center justify-center gap-1 text-xs font-semibold ${
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-0.5 text-[11px] leading-tight font-semibold whitespace-nowrap ${
                   active ? 'cp-accent-text' : 'cp-ink-muted'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                <span>{item.label}</span>
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="truncate max-w-full">{item.label}</span>
               </Link>
             );
           })}

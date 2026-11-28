@@ -41,7 +41,9 @@ services:
       DB_PASSWORD: cleanplate-dev-password
       DB_NAME: cleanplate
       OLLAMA_BASE_URL: http://cleanplate-ollama:11434
-      OLLAMA_MODEL: qwen3.5:4b
+      OLLAMA_MODEL: qwen2.5:3b
+      # Optional self-hosted SearXNG URL for Discover tab (leave blank for DuckDuckGo fallback)
+      SEARXNG_URL: ""
       SESSION_SECRET: dev-session-secret-change-in-production-32chars
       PUID: 99
       PGID: 100
