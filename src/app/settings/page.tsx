@@ -339,7 +339,7 @@ export default function SettingsPage() {
                       ? health.ollama.modelAvailable
                         ? `Ready (${health.ollama.model})`
                         : `Connected — pull model "${health.ollama.model}"`
-                      : `Offline (${health?.ollama.model || 'qwen2.5:3b'})`}
+                      : `Offline (${health?.ollama.model || 'qwen2.5:1.5b'})`}
                   </p>
                 </div>
               </div>

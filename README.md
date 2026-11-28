@@ -8,8 +8,8 @@ No cloud subscriptions, no life-story recipe blog fluff, and built for both phon
 
 ## Key Features
 
-- **Discover Recipes Tab:** Instant zero-config recommendations powered by **TheMealDB** (complete with recipe photos and one-tap **Import & Preview**), plus a multi-tier search pipeline (`SEARXNG_URL` → optional `BRAVE_SEARCH_API_KEY` → DuckDuckGo HTML/Lite → automatic TheMealDB catalog fallback) so Discover never dead-ends on rate limits. Also includes **Use My Pantry** matching and `Already Saved` badges.
-- **Hybrid Local Recipe Import:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, TheMealDB card, or raw text. CleanPlate supports instant structured extraction for TheMealDB URLs, deterministic `JSON-LD` parsing for recipe blogs, bundled `yt-dlp` for video descriptions & auto-captions, and your local **Ollama** model (`qwen2.5:3b`) with constrained JSON Schema outputs to strip fluff into structured ingredients & steps.
+- **Discover Recipes Tab:** Instant zero-config recommendations powered by **TheMealDB** (complete with recipe photos and one-tap **Import & Preview**), plus a multi-tier search pipeline (`SEARXNG_URL` → optional `BRAVE_SEARCH_API_KEY` → DuckDuckGo HTML/Lite → automatic TheMealDB catalog fallback) with listicle/roundup filtering, JSON-LD recipe metadata enrichment, and an SSRF-safe thumbnail proxy (`/api/discover/image`). Also includes **Use My Pantry** matching and `Already Saved` badges.
+- **Hybrid Local Recipe Import:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, TheMealDB card, or raw text. CleanPlate supports instant structured extraction for TheMealDB URLs, deterministic `JSON-LD` parsing for recipe blogs, bundled `yt-dlp` (with TikTok short-link & oEmbed/meta fallback) for video descriptions & auto-captions, and your local **Ollama** model (`qwen2.5:1.5b` default) with constrained JSON Schema outputs to strip fluff into structured ingredients & steps.
 - **Convert to Gluten-Free Preview Converter:** Instantly swap common gluten-containing ingredients (flours, pastas, soy sauce, breadcrumbs, oats, beer, and grains) to 1:1 gluten-free alternatives with inline swap summaries, one-click **Undo**, `gluten-free` auto-tagging, and optional local Ollama **AI Refine Steps** adjustment.
 - **Shared Household Sync:** Local email/password accounts (`scrypt` + signed HTTP-only cookies) with 6-character household invite codes and live multi-device SSE sync (`/api/events`).
 - **At-Home Pantry Cross-Referencing:** Track ingredients you have at home; every recipe card and detail page automatically shows green Pantry badges and `"Can Make Now"` coverage.
@@ -23,11 +23,11 @@ No cloud subscriptions, no life-story recipe blog fluff, and built for both phon
 
 ---
 
-## Unraid Deployment Guide (Custom Network + Intel iGPU Ollama)
+## Container Configuration Guide (Unraid & Docker Compose)
 
-CleanPlate runs cleanly on a private custom Docker network (`cleanplate-net`) so MariaDB and Ollama never need extra host ports exposed.
+CleanPlate runs cleanly on a private custom Docker network (`cleanplate-net`) so MariaDB, Ollama, and optional SearXNG communicate by container name without exposing internal database or AI ports to your router.
 
-### 1. Create the Custom Docker Network (One Time)
+### 0. Create the Custom Docker Network (Unraid — One Time)
 
 Open the Unraid terminal and run:
 
@@ -35,55 +35,106 @@ Open the Unraid terminal and run:
 docker network create cleanplate-net
 ```
 
-### 2. Deploy MariaDB on `cleanplate-net`
+*(Docker Compose creates `cleanplate-net` automatically when using `docker-compose.dev.yml`.)*
 
-Install **MariaDB** (e.g., `mariadb:11`) from Unraid Community Applications:
+### 1. Required — MariaDB (`mariadb:11`)
+
+Dedicated database container on `cleanplate-net`:
+
 - **Container Name:** `cleanplate-mariadb`
 - **Network Type:** `Custom : cleanplate-net`
+- **Volume:** `/mnt/user/appdata/cleanplate-mariadb` → `/var/lib/mysql`
 - **Environment Variables:**
   - `MARIADB_DATABASE=cleanplate`
   - `MARIADB_USER=cleanplate`
   - `MARIADB_PASSWORD=<strong-password>`
   - `MARIADB_ROOT_PASSWORD=<strong-root-password>`
 
-### 3. Deploy Ollama on `cleanplate-net` (with Intel UHD iGPU Vulkan)
+### 2. Required — Ollama (`ollama/ollama:latest`)
 
-Install **Ollama** (`ollama/ollama:latest`):
+Local AI container on `cleanplate-net` for video/text extraction and Gluten-Free step refinement:
+
 - **Container Name:** `cleanplate-ollama`
 - **Network Type:** `Custom : cleanplate-net`
-- **Extra Parameters (Intel iGPU pass-through, e.g. Pentium Gold 8505 UHD):**
-  ```text
-  --device=/dev/dri
-  ```
-  Ollama's official Docker image bundles Vulkan support and automatically accelerates inference when `/dev/dri` is mounted.
-- Pull the default lightweight model once the container starts:
+- **Volume:** `/mnt/user/appdata/ollama` → `/root/.ollama`
+- **Intel iGPU (Unraid / Linux) Tuning:**
+  - **Extra Parameters:** `--device=/dev/dri` (passes through Intel UHD iGPU, e.g. Pentium Gold 8505)
+  - **Environment Variables:**
+    - `OLLAMA_VULKAN=true` — enables Vulkan iGPU acceleration
+    - `OLLAMA_FLASH_ATTENTION=false` — **keep `false`** on Intel iGPUs with Vulkan to avoid stability and garbled-output bugs
+    - `OLLAMA_KEEP_ALIVE=-1` — keeps the ~1 GB model permanently warm in spare RAM, eliminating cold-load delays
+    - `OLLAMA_NUM_PARALLEL=1` — prevents concurrent prompt contention on low-power iGPUs
+- **Pull the recommended default model:**
   ```bash
-  docker exec -it cleanplate-ollama ollama pull qwen2.5:3b
+  docker exec -it cleanplate-ollama ollama pull qwen2.5:1.5b
   ```
-  *(You can swap `OLLAMA_MODEL` to any model you prefer, such as `gemma4:e4b` or `phi4-mini`.)*
+  *(Optional alternatives: `qwen2.5:3b` for slightly larger extraction capacity, or `qwen3:1.7b` which also respects `think: false`.)*
+- **Verify Ollama iGPU & model readiness:**
+  ```bash
+  docker exec cleanplate-ollama ollama run qwen2.5:1.5b --verbose "Reply with OK."
+  docker exec cleanplate-ollama ollama ps
+  ```
 
-### 4. Deploy CleanPlate via Unraid Template
+### 3. Required — CleanPlate (`ghcr.io/tortugas12/cleanplate:latest`)
 
-Use `unraid/cleanplate.xml` in this repository (or add `https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/cleanplate.xml` to Unraid):
-- **Repository:** `ghcr.io/tortugas12/cleanplate:latest`
+Deploy via `unraid/cleanplate.xml` (or add `https://raw.githubusercontent.com/Tortugas12/CleanPlate/main/unraid/cleanplate.xml` to Unraid):
+
+- **Container Name:** `cleanplate`
 - **Network Type:** `Custom : cleanplate-net`
 - **Port:** `3000`
-- **Appdata Path:** `/mnt/user/appdata/cleanplate` → `/data`
-- **Variables:**
+- **Appdata Volume:** `/mnt/user/appdata/cleanplate` → `/data`
+- **Required Variables:**
   - `DB_HOST=cleanplate-mariadb`
   - `DB_PORT=3306`
   - `DB_USER=cleanplate`
-  - `DB_PASSWORD=<same password from step 2>`
+  - `DB_PASSWORD=<same password as MariaDB>`
   - `DB_NAME=cleanplate`
   - `OLLAMA_BASE_URL=http://cleanplate-ollama:11434`
-  - `OLLAMA_MODEL=qwen2.5:3b`
-  - `SEARXNG_URL=` *(optional: point to a self-hosted SearXNG container for full web recipe search)*
-  - `BRAVE_SEARCH_API_KEY=` *(optional: Brave Search API key between SearXNG and DuckDuckGo/TheMealDB)*
+  - `OLLAMA_MODEL=qwen2.5:1.5b`
   - `SESSION_SECRET=<generate with: openssl rand -hex 32>`
-  - `COOKIE_SECURE=false` *(set to `true` only if accessed exclusively over HTTPS)*
+- **Ollama Performance & Guardrail Variables (Optional — Defaults Tuned for Local iGPU):**
+  - `OLLAMA_KEEP_ALIVE=-1` *(keeps model resident in memory)*
+  - `OLLAMA_MAX_INPUT_CHARS=3500` *(clamped `1000..12000`; caps prompt prefill length)*
+  - `OLLAMA_NUM_PREDICT=1024` *(clamped `256..4096`; prevents runaway JSON loops)*
+  - `OLLAMA_TIMEOUT_MS=180000` *(clamped `15000..600000`; 3-minute extraction timeout)*
+  - `OLLAMA_NUM_CTX=` *(optional exact override; auto-sized between `2048`/`3072`/`4096` by default)*
+- **Permissions & Cookies:**
+  - `COOKIE_SECURE=false` *(keep `false` for `http://<unraid-ip>:3000` LAN access; set `true` only if served exclusively over HTTPS)*
   - `PUID=99`, `PGID=100`
 
 CleanPlate automatically waits for MariaDB and runs Drizzle migrations on container startup—no manual SQL required.
+
+### 4. Optional — SearXNG (`searxng/searxng:latest`, Recommended for Discover)
+
+By default, Discover loads instant recommendations from **TheMealDB** with zero extra containers. For full, rate-limit-free web recipe search with verified recipe thumbnails across blogs like Serious Eats, Minimalist Baker, and RecipeTin Eats, pair CleanPlate with a local **SearXNG** container:
+
+1. Attach **SearXNG** (`cleanplate-searxng`) to **`cleanplate-net`** (or start it via Docker Compose with `docker compose -f docker-compose.dev.yml --profile searxng up -d`).
+2. Edit SearXNG's `settings.yml` (`/mnt/user/appdata/searxng/settings.yml` on Unraid, or `./searxng/settings.yml` with Compose) to enable JSON API output (required because SearXNG disables JSON by default and returns `HTTP 403` without it):
+   ```yaml
+   search:
+     formats:
+       - html
+       - json
+   ```
+3. Restart the SearXNG container.
+4. Set `SEARXNG_URL=http://cleanplate-searxng:8080` in CleanPlate's container settings and restart CleanPlate.
+5. Verify JSON search works from your Unraid terminal or CleanPlate container:
+   ```bash
+   curl -s "http://<searxng-ip>:8080/search?q=chicken+parmesan+recipe&format=json" | head -c 300
+   ```
+
+### 5. Optional — Brave Search API (`BRAVE_SEARCH_API_KEY`)
+
+Discover searches providers in this priority order:
+
+1. **SearXNG** (`SEARXNG_URL`)
+2. **Brave Search API** (`BRAVE_SEARCH_API_KEY`)
+3. **DuckDuckGo HTML/Lite** (zero-config fallback)
+4. **TheMealDB Catalog** (automatic fallback if web search is unavailable/rate-limited, and default zero-config recommendations source)
+
+### 6. Optional — Video Cookies (`/data/cookies.txt`)
+
+If YouTube, TikTok, or Instagram rate-limits `yt-dlp` from your server IP, export a Netscape-format `cookies.txt` file and place it at `/mnt/user/appdata/cleanplate/cookies.txt` (mounted to `/data/cookies.txt` inside the container). CleanPlate automatically passes `--cookies /data/cookies.txt` whenever that file is present.
 
 ---
 
@@ -117,36 +168,15 @@ This proxies `https://<unraid-host>.<your-tailnet>.ts.net` directly to CleanPlat
 
 ---
 
-## Setting Up SearXNG on Unraid (Optional — Recommended for Full Web Recipe Search)
+## Upgrading Existing Installs (`qwen2.5:3b` / `qwen3.5:4b` → `qwen2.5:1.5b`)
 
-By default, Discover loads instant recommendations from **TheMealDB** with zero extra containers. If you also want full, rate-limit-free web recipe search across blogs like Serious Eats, Minimalist Baker, and NYT Cooking, pair CleanPlate with a local **SearXNG** container:
-
-1. Install **SearXNG** from Unraid Community Applications and attach it to the same **`cleanplate-net`** custom Docker network.
-2. Edit `/mnt/user/appdata/searxng/settings.yml` and enable `json` under `search:` → `formats:` (required because SearXNG disables JSON API output by default and returns `HTTP 403` without it):
-   ```yaml
-   search:
-     formats:
-       - html
-       - json
-   ```
-3. Restart the SearXNG container.
-4. In CleanPlate's Unraid template, set `SEARXNG_URL=http://searxng:8080` (matching your SearXNG container name and internal port) and apply/restart CleanPlate.
-5. Verify connectivity from the Unraid terminal or inside the CleanPlate container:
-   ```bash
-   docker exec cleanplate curl -s "http://searxng:8080/search?q=pasta+recipe&format=json" | head -c 300
-   ```
-
----
-
-## Upgrading Existing Installs (`qwen3.5:4b` → `qwen2.5:3b`)
-
-If you deployed `rev_01` or earlier with `qwen3.5:4b`, pull the lighter, faster default model and update `OLLAMA_MODEL` in your Unraid template:
+If you deployed earlier with `qwen2.5:3b` or `qwen3.5:4b`, pull the faster `qwen2.5:1.5b` default model and update your CleanPlate environment variables:
 
 ```bash
-docker exec cleanplate-ollama ollama pull qwen2.5:3b
+docker exec cleanplate-ollama ollama pull qwen2.5:1.5b
 ```
 
-Then set `OLLAMA_MODEL=qwen2.5:3b` in CleanPlate's Unraid container settings and click **Apply**.
+Then update `OLLAMA_MODEL=qwen2.5:1.5b` (and optionally `OLLAMA_KEEP_ALIVE=-1`) in your Unraid template or `.env` and click **Apply**.
 
 ---
 
@@ -160,12 +190,17 @@ Then set `OLLAMA_MODEL=qwen2.5:3b` in CleanPlate's Unraid container settings and
 | `DB_PASSWORD` | — | Yes | MariaDB database password |
 | `DB_NAME` | `cleanplate` | Yes | MariaDB database name |
 | `OLLAMA_BASE_URL` | `http://cleanplate-ollama:11434` | Yes | Base URL for your local Ollama API server |
-| `OLLAMA_MODEL` | `qwen2.5:3b` | Yes | Ollama model used for recipe extraction & AI GF step refinement |
-| `SEARXNG_URL` | *(blank)* | No | Self-hosted SearXNG URL (e.g. `http://searxng:8080`); requires `json` format enabled |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Yes | Ollama model used for recipe extraction & AI GF step refinement |
+| `OLLAMA_KEEP_ALIVE` | `-1` | No | Keep model resident in Ollama RAM (`-1` = always warm) |
+| `OLLAMA_MAX_INPUT_CHARS` | `3500` | No | Max cleaned chars sent to Ollama (`1000..12000`) |
+| `OLLAMA_NUM_PREDICT` | `1024` | No | Max JSON output tokens per Ollama call (`256..4096`) |
+| `OLLAMA_TIMEOUT_MS` | `180000` | No | Ollama HTTP request timeout in ms (`15000..600000`) |
+| `OLLAMA_NUM_CTX` | *(auto)* | No | Optional context window override; auto-sized (`2048`/`3072`/`4096`) when unset |
+| `SEARXNG_URL` | *(blank)* | No | Self-hosted SearXNG URL (e.g. `http://cleanplate-searxng:8080`); requires `json` format enabled |
 | `BRAVE_SEARCH_API_KEY` | *(blank)* | No | Optional Brave Search API key (`X-Subscription-Token`) for web recipe search |
 | `SESSION_SECRET` | — | Yes | 32+ character random hex secret for signing session cookies (`openssl rand -hex 32`) |
 | `COOKIE_SECURE` | `false` | No | Set `true` only when serving strictly over HTTPS; keep `false` for HTTP LAN access |
-| `DATA_DIR` | `/data` (`./data` local) | No | Persistent directory for locally cached recipe images |
+| `DATA_DIR` | `/data` (`./data` local) | No | Persistent directory for locally cached recipe images and optional `cookies.txt` |
 | `PUID` | `99` | No | Unraid container user ID (`nobody = 99`) |
 | `PGID` | `100` | No | Unraid container group ID (`users = 100`) |
 
@@ -179,7 +214,7 @@ npm install
 npm run dev
 ```
 
-Or run the full stack locally with Docker Compose:
+Or run the full stack locally with Docker Compose (add `--profile searxng` to include SearXNG):
 
 ```bash
 docker compose -f docker-compose.dev.yml up --build

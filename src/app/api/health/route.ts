@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { pingDatabase } from '@/db';
+import { getOllamaBaseUrl, getOllamaModel } from '@/server/extract/ollama';
 
 export const dynamic = 'force-dynamic';
 
@@ -8,11 +9,8 @@ async function checkOllama(): Promise<{
   model: string;
   modelAvailable: boolean;
 }> {
-  const baseUrl = (process.env.OLLAMA_BASE_URL || 'http://cleanplate-ollama:11434').replace(
-    /\/+$/,
-    '',
-  );
-  const targetModel = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
+  const baseUrl = getOllamaBaseUrl();
+  const targetModel = getOllamaModel();
 
   try {
     const res = await fetch(`${baseUrl}/api/tags`, {

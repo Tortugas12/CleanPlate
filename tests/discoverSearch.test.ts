@@ -1,10 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  },
+}));
+
 import {
   buildRecipeSearchQuery,
   decodeDuckDuckGoUrl,
   decodeHtmlEntities,
+  enrichSearchResults,
+  extractRecipeMetadataFromHtml,
   getDiscoverRecommendations,
   isBlockedRecipeDomain,
+  isListicleOrRoundup,
   mapBraveResults,
   mapSearxngResults,
   normalizeRecipeUrl,
@@ -215,6 +225,7 @@ describe('discover search helpers', () => {
 
     const first = await searchRecipes({
       query: 'garlic butter pasta',
+      enrich: false,
       fetchFn: fetchMock,
     });
     expect(first.ok).toBe(true);
@@ -227,6 +238,7 @@ describe('discover search helpers', () => {
 
     const second = await searchRecipes({
       query: 'garlic butter pasta',
+      enrich: false,
       fetchFn: fetchMock,
     });
     expect(second.ok).toBe(true);
@@ -239,6 +251,7 @@ describe('discover search helpers', () => {
     const refreshed = await searchRecipes({
       query: 'garlic butter pasta',
       refresh: true,
+      enrich: false,
       fetchFn: fetchMock,
     });
     expect(refreshed.ok).toBe(true);
@@ -276,6 +289,7 @@ describe('discover search helpers', () => {
 
     const braveOutcome = await searchRecipes({
       query: 'tacos',
+      enrich: false,
       fetchFn: braveFallbackFetch,
     });
     expect(braveOutcome.ok).toBe(true);
@@ -299,6 +313,7 @@ describe('discover search helpers', () => {
 
     const ddgLiteOutcome = await searchRecipes({
       query: 'garlic shrimp',
+      enrich: false,
       fetchFn: ddgLiteFallbackFetch,
     });
     expect(ddgLiteOutcome.ok).toBe(true);
@@ -337,6 +352,7 @@ describe('discover search helpers', () => {
 
     const mealDbOutcome = await searchRecipes({
       query: 'teriyaki chicken',
+      enrich: false,
       fetchFn: mealDbFallbackFetch,
     });
     expect(mealDbOutcome.ok).toBe(true);
@@ -409,6 +425,12 @@ describe('discover search helpers', () => {
         }
         return new Response('SearXNG down', { status: 500 });
       }
+      if (url.includes('seriouseats.com')) {
+        return new Response(
+          '<html><head><meta property="og:image" content="https://www.seriouseats.com/pasta.jpg" /></head></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
       // TheMealDB fallback for failed shelf
       return new Response(
         JSON.stringify({
@@ -434,7 +456,250 @@ describe('discover search helpers', () => {
       expect(rec.fallbackUsed).toBe(true);
       expect(rec.sections).toHaveLength(4);
       expect(rec.sections[0]?.items[0]?.title).toBe('SearXNG Weeknight Pasta');
+      expect(rec.sections[0]?.items[0]?.imageUrl).toBe(
+        'https://www.seriouseats.com/pasta.jpg',
+      );
       expect(rec.sections[1]?.items[0]?.domain).toBe('themealdb.com');
     }
+  });
+
+  it('filters listicle/roundup titles and paths without blocking single recipes with numbers', () => {
+    expect(
+      isListicleOrRoundup(
+        '28 meals for busy weeknights',
+        'https://example.com/28-meals-for-weeknights',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        '50 Easy Weeknight Dinners',
+        'https://example.com/dinners',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Top 15 Healthy Recipes to Try',
+        'https://example.com/healthy',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Creamy Pasta Ideas',
+        'https://www.bonappetit.com/collections/pasta',
+      ),
+    ).toBe(true);
+    expect(
+      isListicleOrRoundup(
+        'Chicken Favorites',
+        'https://www.delish.com/cooking/recipe-ideas/g123/chicken',
+      ),
+    ).toBe(true);
+
+    // Single recipes with numbers MUST NOT be blocked
+    expect(
+      isListicleOrRoundup(
+        '30-Minute Garlic Butter Chicken',
+        'https://www.budgetbytes.com/30-minute-garlic-butter-chicken/',
+      ),
+    ).toBe(false);
+    expect(
+      isListicleOrRoundup(
+        '3-Ingredient Pancakes',
+        'https://www.seriouseats.com/3-ingredient-pancakes',
+      ),
+    ).toBe(false);
+    expect(
+      isListicleOrRoundup(
+        '15-Minute Spicy Sesame Noodles',
+        'https://example.com/recipes/15-minute-sesame-noodles',
+      ),
+    ).toBe(false);
+  });
+
+  it('extracts SearXNG img_src, thumbnail_src, and thumbnail fields and drops listicles', () => {
+    const mapped = mapSearxngResults({
+      results: [
+        {
+          title: '50 Easy Dinner Recipes',
+          url: 'https://www.delish.com/cooking/recipe-ideas/g1/50-dinners/',
+          content: 'Roundup',
+        },
+        {
+          title: 'Crispy Tofu Stir Fry',
+          url: 'https://www.minimalistbaker.com/crispy-tofu-stir-fry/',
+          content: 'Easy weeknight tofu.',
+          thumbnail_src: 'https://minimalistbaker.com/tofu.jpg',
+        },
+        {
+          title: 'Lemon Garlic Salmon',
+          url: 'https://www.recipetineats.com/lemon-garlic-salmon/',
+          content: 'Juicy baked salmon.',
+          img_src: 'https://recipetineats.com/salmon.jpg',
+        },
+      ],
+    });
+
+    expect(mapped).toHaveLength(2);
+    expect(mapped[0]?.imageUrl).toBe('https://minimalistbaker.com/tofu.jpg');
+    expect(mapped[1]?.imageUrl).toBe('https://recipetineats.com/salmon.jpg');
+  });
+
+  it('extracts JSON-LD Recipe.image, og:image, relative URLs, and ItemList schema from HTML', () => {
+    const recipeHtml = `
+      <html>
+        <head>
+          <title>Garlic Butter Salmon - Test Kitchen</title>
+          <link rel="canonical" href="https://example.com/recipes/garlic-salmon" />
+          <meta property="og:image" content="/images/og-salmon.jpg" />
+          <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@graph": [
+                {
+                  "@type": "Recipe",
+                  "name": "Garlic Butter Salmon",
+                  "image": [{ "@type": "ImageObject", "url": "/images/recipe-hero.jpg" }]
+                }
+              ]
+            }
+          </script>
+        </head>
+      </html>
+    `;
+
+    expect(
+      extractRecipeMetadataFromHtml(
+        recipeHtml,
+        'https://example.com/recipes/garlic-salmon',
+      ),
+    ).toEqual({
+      hasRecipeSchema: true,
+      hasItemListSchema: false,
+      pageTitle: 'Garlic Butter Salmon - Test Kitchen',
+      imageUrl: 'https://example.com/images/recipe-hero.jpg',
+    });
+
+    const itemListHtml = `
+      <html>
+        <head>
+          <title>25 Best Weeknight Chicken Recipes</title>
+          <script type="application/ld+json">
+            { "@context": "https://schema.org", "@type": "ItemList", "numberOfItems": 25 }
+          </script>
+        </head>
+      </html>
+    `;
+
+    expect(
+      extractRecipeMetadataFromHtml(itemListHtml, 'https://example.com/chicken'),
+    ).toEqual({
+      hasRecipeSchema: false,
+      hasItemListSchema: true,
+      pageTitle: '25 Best Weeknight Chicken Recipes',
+      imageUrl: null,
+    });
+  });
+
+  it('enriches search results in parallel, drops ItemList roundups, ranks Recipe+image first, and caches enriched results', async () => {
+    process.env.SEARXNG_URL = 'http://searxng.local:8080';
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith('http://searxng.local:8080')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Chicken Dinner Ideas',
+                url: 'https://blog-a.example/chicken-guide',
+                content: 'Lots of chicken.',
+              },
+              {
+                title: 'Simple Tomato Soup',
+                url: 'https://blog-b.example/tomato-soup',
+                content: 'Cozy soup.',
+              },
+              {
+                title: 'Garlic Butter Chicken',
+                url: 'https://blog-c.example/garlic-chicken',
+                content: 'Juicy skillet chicken.',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.includes('blog-a.example')) {
+        return new Response(
+          `<html><head>
+            <title>30 Best Chicken Recipes for Dinner</title>
+            <script type="application/ld+json">{"@type":"ItemList"}</script>
+          </head></html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+
+      if (url.includes('blog-b.example')) {
+        return new Response(
+          '<html><head><title>Simple Tomato Soup</title></head></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+
+      return new Response(
+        `<html><head>
+          <title>Garlic Butter Chicken</title>
+          <meta property="og:image" content="https://cdn.blog-c.example/chicken.webp" />
+          <script type="application/ld+json">{"@type":"Recipe","name":"Garlic Butter Chicken"}</script>
+        </head></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      );
+    });
+
+    const first = await searchRecipes({
+      query: 'chicken soup',
+      fetchFn: fetchMock,
+    });
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.cached).toBe(false);
+      expect(first.items).toHaveLength(2);
+      expect(first.items[0]?.title).toBe('Garlic Butter Chicken');
+      expect(first.items[0]?.imageUrl).toBe(
+        'https://cdn.blog-c.example/chicken.webp',
+      );
+      expect(first.items[1]?.title).toBe('Simple Tomato Soup');
+    }
+
+    const callsAfterFirst = fetchMock.mock.calls.length;
+    const second = await searchRecipes({
+      query: 'chicken soup',
+      fetchFn: fetchMock,
+    });
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.cached).toBe(true);
+      expect(second.items[0]?.imageUrl).toBe(
+        'https://cdn.blog-c.example/chicken.webp',
+      );
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfterFirst);
+
+    // Direct enrichSearchResults preserves TheMealDB items without fetching
+    const direct = await enrichSearchResults(
+      [
+        {
+          title: 'MealDB Dish',
+          url: 'https://www.themealdb.com/meal/1234',
+          normalizedUrl: 'https://themealdb.com/meal/1234',
+          domain: 'themealdb.com',
+          snippet: 'Built-in dish',
+          imageUrl: 'https://www.themealdb.com/images/media/meals/1234.jpg',
+        },
+      ],
+      vi.fn<typeof fetch>(),
+    );
+    expect(direct).toHaveLength(1);
   });
 });

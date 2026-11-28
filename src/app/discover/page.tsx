@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  UtensilsCrossed,
   X,
 } from 'lucide-react';
 import {
@@ -141,31 +142,54 @@ function DiscoverSkeletonGrid({ count = 6 }: { count?: number }) {
       {Array.from({ length: count }).map((_, idx) => (
         <div
           key={idx}
-          className="h-44 rounded-2xl cp-surface-muted animate-pulse border cp-border"
-        />
+          className="rounded-2xl cp-surface border cp-border p-4 space-y-3"
+        >
+          <div className="aspect-[16/10] w-full rounded-xl cp-surface-muted animate-pulse" />
+          <div className="space-y-2">
+            <div className="h-5 w-28 rounded-full cp-surface-muted animate-pulse" />
+            <div className="h-5 w-4/5 rounded-lg cp-surface-muted animate-pulse" />
+            <div className="h-4 w-3/5 rounded-lg cp-surface-muted animate-pulse" />
+          </div>
+          <div className="h-11 w-full rounded-xl cp-surface-muted animate-pulse" />
+        </div>
       ))}
     </div>
   );
 }
 
+function getDiscoverImageSrc(imageUrl?: string): string | null {
+  if (!imageUrl) return null;
+  const trimmed = imageUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return `/api/discover/image?url=${encodeURIComponent(trimmed)}`;
+  }
+  return trimmed;
+}
+
 function DiscoverResultCard({ item }: { item: DiscoverCardItem }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const showThumbnail = Boolean(item.imageUrl) && !imgFailed;
+  const proxiedSrc = getDiscoverImageSrc(item.imageUrl);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showThumbnail = Boolean(proxiedSrc) && failedSrc !== proxiedSrc;
 
   return (
     <Card className="flex flex-col justify-between gap-4 hover:border-[#D95D39]/50 transition-colors">
       <div className="space-y-3">
-        {showThumbnail ? (
-          <div className="aspect-[16/10] w-full overflow-hidden rounded-xl cp-surface-muted border cp-border">
+        <div className="aspect-[16/10] w-full overflow-hidden rounded-xl cp-surface-muted border cp-border">
+          {showThumbnail && proxiedSrc ? (
             <img
-              src={item.imageUrl}
+              src={proxiedSrc}
               alt={item.title}
               loading="lazy"
-              onError={() => setImgFailed(true)}
+              onError={() => setFailedSrc(proxiedSrc)}
               className="w-full h-full object-cover"
             />
-          </div>
-        ) : null}
+          ) : (
+            <div className="w-full h-full flex items-center justify-center bg-[#D95D39]/10 text-[#D95D39]/60">
+              <UtensilsCrossed className="w-9 h-9" aria-hidden="true" />
+            </div>
+          )}
+        </div>
 
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">

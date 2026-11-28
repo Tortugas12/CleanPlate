@@ -6,25 +6,101 @@ import {
 } from '@/domain/types';
 import { guessAisle, type ExtractedRecipeDraft } from '@/domain/jsonld';
 
-export const OLLAMA_MAX_INPUT_CHARS = 6000;
-const OLLAMA_TIMEOUT_MS = 300_000; // 5 minutes for cold model loads on low-power iGPU
+export const DEFAULT_OLLAMA_MODEL = 'qwen2.5:1.5b';
+export const DEFAULT_OLLAMA_KEEP_ALIVE = '-1';
+export const DEFAULT_OLLAMA_MAX_INPUT_CHARS = 3500;
+export const DEFAULT_OLLAMA_NUM_PREDICT = 1024;
+export const DEFAULT_OLLAMA_TIMEOUT_MS = 180_000;
 
-const RECIPE_SYSTEM_PROMPT = `You are a culinary recipe extractor. Convert the user's messy recipe webpage text, video caption, or transcript into a clean, zero-fluff structured JSON object.
-Rules:
-- Remove all life stories, ads, sponsorships, and filler.
-- "title": concise recipe title (string).
-- "servings": positive number (default 4 if not stated).
-- "prepMinutes": integer minutes or null.
-- "cookMinutes": integer minutes or null.
-- "ingredients": array of objects with:
-  - "quantity": positive number or null (convert fractions like 1/2 to 0.5)
-  - "unit": standard unit string ("tsp", "tbsp", "cup", "oz", "fl oz", "lb", "g", "kg", "ml", "L", "clove", "can", "pinch", etc.) or null
-  - "name": clean ingredient name without prep adjectives if possible
-  - "notes": prep instructions like "finely diced" or null
-  - "aisle": one of "Produce", "Dairy & Eggs", "Meat & Seafood", "Bakery", "Pantry & Dry Goods", "Spices", "Frozen", "Other"
-- "steps": ordered array of clear, concise cooking step strings.
-- "tags": up to 5 short lowercase tags (e.g., "dinner", "quick", "pasta").
-- "notes": optional short tip or null.
+function parseClampedIntEnv(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+export function getOllamaBaseUrl(): string {
+  return (process.env.OLLAMA_BASE_URL || 'http://cleanplate-ollama:11434')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+export function getOllamaModel(): string {
+  return process.env.OLLAMA_MODEL?.trim() || DEFAULT_OLLAMA_MODEL;
+}
+
+export function getOllamaKeepAlive(): string {
+  return process.env.OLLAMA_KEEP_ALIVE?.trim() || DEFAULT_OLLAMA_KEEP_ALIVE;
+}
+
+export function getOllamaMaxInputChars(): number {
+  return parseClampedIntEnv(
+    'OLLAMA_MAX_INPUT_CHARS',
+    DEFAULT_OLLAMA_MAX_INPUT_CHARS,
+    1000,
+    12000,
+  );
+}
+
+export function getOllamaNumPredict(): number {
+  return parseClampedIntEnv(
+    'OLLAMA_NUM_PREDICT',
+    DEFAULT_OLLAMA_NUM_PREDICT,
+    256,
+    4096,
+  );
+}
+
+export function getOllamaTimeoutMs(): number {
+  return parseClampedIntEnv(
+    'OLLAMA_TIMEOUT_MS',
+    DEFAULT_OLLAMA_TIMEOUT_MS,
+    15_000,
+    600_000,
+  );
+}
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 4);
+}
+
+export function computeDynamicNumCtx(
+  messages: OllamaChatMessage[],
+  numPredict: number = getOllamaNumPredict(),
+): number {
+  const overrideRaw = process.env.OLLAMA_NUM_CTX?.trim();
+  if (overrideRaw) {
+    const parsed = Number.parseInt(overrideRaw, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(8192, Math.max(512, parsed));
+    }
+  }
+
+  const combinedText = messages.map((m) => m.content).join('\n');
+  const needed = estimateTokens(combinedText) + numPredict + 256;
+
+  if (needed <= 2048) return 2048;
+  if (needed <= 3072) return 3072;
+  return 4096;
+}
+
+const RECIPE_SYSTEM_PROMPT = `Extract a clean recipe JSON from the user's text. Ignore ads, sponsorships, and filler.
+Fields:
+- title: concise recipe title (string)
+- servings: positive number (default 4)
+- prepMinutes: integer or null
+- cookMinutes: integer or null
+- ingredients: [{ quantity: number|null (convert fractions to decimals), unit: string|null (e.g. tsp, tbsp, cup, oz, fl oz, lb, g, kg, ml, L, clove, can, pinch), name: string, notes: string|null, aisle: "Produce"|"Dairy & Eggs"|"Meat & Seafood"|"Bakery"|"Pantry & Dry Goods"|"Spices"|"Frozen"|"Other" }]
+- steps: ordered array of clear, concise cooking step strings
+- tags: up to 5 short lowercase tags
+- notes: short tip or null
 Return ONLY valid JSON matching the schema.`;
 
 const RECIPE_JSON_SCHEMA = {
@@ -87,6 +163,12 @@ export interface OllamaChatMessage {
   content: string;
 }
 
+export interface OllamaChatResult {
+  content: string;
+  durationMs: number;
+  model: string;
+}
+
 interface OllamaChatResponse {
   message?: { content?: string };
   total_duration?: number;
@@ -94,15 +176,17 @@ interface OllamaChatResponse {
   eval_count?: number;
 }
 
-export async function callOllamaChat(
+export async function callOllamaChatDetailed(
   messages: OllamaChatMessage[],
   formatSchema: Record<string, unknown> = RECIPE_JSON_SCHEMA,
-  timeoutMs: number = OLLAMA_TIMEOUT_MS,
-): Promise<string> {
-  const baseUrl = (
-    process.env.OLLAMA_BASE_URL || 'http://cleanplate-ollama:11434'
-  ).replace(/\/+$/, '');
-  const model = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
+  timeoutMs?: number,
+): Promise<OllamaChatResult> {
+  const baseUrl = getOllamaBaseUrl();
+  const model = getOllamaModel();
+  const keepAlive = getOllamaKeepAlive();
+  const numPredict = getOllamaNumPredict();
+  const numCtx = computeDynamicNumCtx(messages, numPredict);
+  const effectiveTimeoutMs = timeoutMs ?? getOllamaTimeoutMs();
   const startedAt = Date.now();
 
   let res: Response;
@@ -114,12 +198,17 @@ export async function callOllamaChat(
         model,
         stream: false,
         think: false,
-        keep_alive: '15m',
-        options: { temperature: 0, num_ctx: 4096 },
+        keep_alive: keepAlive,
+        options: {
+          temperature: 0,
+          num_ctx: numCtx,
+          num_predict: numPredict,
+          repeat_penalty: 1.1,
+        },
         messages,
         format: formatSchema,
       }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     });
   } catch (err) {
     const elapsedMs = Date.now() - startedAt;
@@ -133,7 +222,7 @@ export async function callOllamaChat(
     });
     if (isTimeout) {
       throw new Error(
-        `Local Ollama AI timed out after ${Math.round(timeoutMs / 1000)}s while running "${model}".`,
+        `Local Ollama AI timed out after ${Math.round(effectiveTimeoutMs / 1000)}s while running "${model}". Try setting a smaller OLLAMA_MODEL (e.g. qwen2.5:1.5b), lowering OLLAMA_MAX_INPUT_CHARS, or raising OLLAMA_TIMEOUT_MS.`,
       );
     }
     throw new Error(
@@ -152,7 +241,7 @@ export async function callOllamaChat(
   }
 
   const data = (await res.json()) as OllamaChatResponse;
-  const totalDurationMs =
+  const durationMs =
     typeof data.total_duration === 'number'
       ? Math.round(data.total_duration / 1_000_000)
       : Date.now() - startedAt;
@@ -162,7 +251,7 @@ export async function callOllamaChat(
       : null;
 
   console.info(
-    `[ollama] completed model=${model} total_duration=${totalDurationMs}ms` +
+    `[ollama] completed model=${model} num_ctx=${numCtx} num_predict=${numPredict} duration=${durationMs}ms` +
       (loadDurationMs !== null ? ` load_duration=${loadDurationMs}ms` : '') +
       (typeof data.eval_count === 'number' ? ` eval_tokens=${data.eval_count}` : ''),
   );
@@ -172,7 +261,16 @@ export async function callOllamaChat(
     console.error(`[ollama] empty response content for model=${model}`);
     throw new Error('Ollama returned an empty response');
   }
-  return content;
+  return { content, durationMs, model };
+}
+
+export async function callOllamaChat(
+  messages: OllamaChatMessage[],
+  formatSchema: Record<string, unknown> = RECIPE_JSON_SCHEMA,
+  timeoutMs?: number,
+): Promise<string> {
+  const result = await callOllamaChatDetailed(messages, formatSchema, timeoutMs);
+  return result.content;
 }
 
 function toExtractedDraft(
@@ -213,8 +311,10 @@ function toExtractedDraft(
 export async function extractRecipeWithOllama(
   cleanedSourceText: string,
   remoteImageUrl: string | null = null,
+  onTiming?: (meta: { ollamaMs: number; model: string }) => void,
 ): Promise<ExtractedRecipeDraft> {
-  const trimmed = cleanedSourceText.trim().slice(0, OLLAMA_MAX_INPUT_CHARS);
+  const maxChars = getOllamaMaxInputChars();
+  const trimmed = cleanedSourceText.trim().slice(0, maxChars);
   if (trimmed.length < 20) {
     throw new Error('Not enough recipe text found to extract');
   }
@@ -225,14 +325,20 @@ export async function extractRecipeWithOllama(
   ];
 
   let lastError = 'Invalid JSON structure';
+  let totalOllamaMs = 0;
+  let lastModel = getOllamaModel();
 
   // Initial attempt + at most 1 corrective retry with validation feedback
   for (let attempt = 0; attempt < 2; attempt++) {
-    const rawContent = await callOllamaChat(messages);
+    const chatResult = await callOllamaChatDetailed(messages);
+    totalOllamaMs += chatResult.durationMs;
+    lastModel = chatResult.model;
+
     try {
-      const json: unknown = JSON.parse(rawContent);
+      const json: unknown = JSON.parse(chatResult.content);
       const validated = ollamaResponseSchema.safeParse(json);
       if (validated.success) {
+        onTiming?.({ ollamaMs: totalOllamaMs, model: lastModel });
         return toExtractedDraft(validated.data, remoteImageUrl);
       }
       lastError = validated.error.issues
@@ -249,7 +355,7 @@ export async function extractRecipeWithOllama(
     }
 
     messages.push(
-      { role: 'assistant', content: rawContent },
+      { role: 'assistant', content: chatResult.content },
       {
         role: 'user',
         content: `Your JSON failed validation: ${lastError}. Return corrected JSON matching the schema with at least one ingredient and one step.`,
@@ -257,5 +363,6 @@ export async function extractRecipeWithOllama(
     );
   }
 
+  onTiming?.({ ollamaMs: totalOllamaMs, model: lastModel });
   throw new Error(`Local AI could not structure this recipe (${lastError})`);
 }

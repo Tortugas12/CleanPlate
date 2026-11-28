@@ -36,6 +36,23 @@ function isValidHttpUrl(value: string): boolean {
   }
 }
 
+function isVideoLinkUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+    return (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'youtu.be' ||
+      host === 'tiktok.com' ||
+      host.endsWith('.tiktok.com') ||
+      host === 'instagram.com' ||
+      host.endsWith('.instagram.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function ImportPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -49,6 +66,7 @@ function ImportPageContent() {
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<RecipeFormInitialValues | null>(null);
   const [extractorBadge, setExtractorBadge] = useState<string | null>(null);
@@ -75,11 +93,26 @@ function ImportPageContent() {
       setError(null);
       setFallbackNotice(null);
       setExtracting(true);
+      setElapsedSeconds(0);
+
+      const isRawText = Boolean(payload.rawText);
+      const isVideo = Boolean(payload.url && isVideoLinkUrl(payload.url));
       setStatusMessage(
-        payload.rawText
-          ? 'Extracting recipe with local Ollama AI…'
-          : 'Fetching link & stripping fluff…',
+        isRawText
+          ? 'Structuring recipe with local Ollama…'
+          : isVideo
+            ? 'Fetching video captions & details…'
+            : 'Fetching recipe page…',
       );
+
+      const startedAt = Date.now();
+      const timerId = window.setInterval(() => {
+        const secs = Math.floor((Date.now() - startedAt) / 1000);
+        setElapsedSeconds(secs);
+        if (!isRawText && secs >= (isVideo ? 5 : 3)) {
+          setStatusMessage('Structuring recipe with local Ollama…');
+        }
+      }, 1000);
 
       try {
         const res = await fetch('/api/extract', {
@@ -137,8 +170,10 @@ function ImportPageContent() {
       } catch {
         setError('Network error while contacting the CleanPlate server.');
       } finally {
+        window.clearInterval(timerId);
         setExtracting(false);
         setStatusMessage(null);
+        setElapsedSeconds(0);
       }
     },
     [router],
@@ -261,9 +296,18 @@ function ImportPageContent() {
             </form>
 
             {extracting && statusMessage ? (
-              <div className="p-3.5 rounded-xl cp-surface-muted flex items-center gap-3 text-sm font-medium cp-ink">
-                <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
-                <span>{statusMessage}</span>
+              <div
+                role="status"
+                aria-live="polite"
+                className="p-3.5 rounded-xl cp-surface-muted flex items-center justify-between gap-3 text-sm font-medium cp-ink"
+              >
+                <div className="flex items-center gap-3">
+                  <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
+                  <span>{statusMessage}</span>
+                </div>
+                <span className="text-xs font-semibold tabular-nums cp-ink-muted shrink-0">
+                  {elapsedSeconds}s
+                </span>
               </div>
             ) : null}
 

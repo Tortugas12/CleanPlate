@@ -1,7 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  },
+}));
+
 import {
+  cleanTranscriptText,
   cleanVttSubtitles,
+  fetchTikTokFallback,
+  parseTikTokHtmlMeta,
   parseYouTubeWatchPageHtml,
+  resolveShortVideoUrl,
 } from '@/server/extract/ytdlp';
 
 describe('parseYouTubeWatchPageHtml', () => {
@@ -28,11 +39,13 @@ describe('parseYouTubeWatchPageHtml', () => {
   });
 
   it('returns null when ytInitialPlayerResponse is missing', () => {
-    expect(parseYouTubeWatchPageHtml('<html><body>No player data</body></html>')).toBeNull();
+    expect(
+      parseYouTubeWatchPageHtml('<html><body>No player data</body></html>'),
+    ).toBeNull();
   });
 });
 
-describe('cleanVttSubtitles', () => {
+describe('cleanVttSubtitles & cleanTranscriptText', () => {
   it('strips VTT headers, timestamps, tags, and consecutive duplicates', () => {
     const vtt = `WEBVTT
 Kind: captions
@@ -50,5 +63,126 @@ Add minced garlic and cook 1 minute.
     expect(cleanVttSubtitles(vtt)).toBe(
       'Heat olive oil in a skillet. Add minced garlic and cook 1 minute.',
     );
+  });
+
+  it('deduplicates rolling captions, overlapping lines, SRT numbers, and hashtag walls', () => {
+    const messy = `1
+00:00:00,500 --> 00:00:02,000
+Add two tablespoons
+
+2
+00:00:02,000 --> 00:00:04,500
+Add two tablespoons of olive oil
+
+3
+00:00:04,500 --> 00:00:07,000
+of olive oil to the hot skillet.
+#recipe #easyrecipe #fyp #tiktokfood #viral #cooking
+`;
+    expect(cleanTranscriptText(messy)).toBe(
+      'Add two tablespoons of olive oil to the hot skillet.',
+    );
+  });
+
+  it('removes standalone hashtag-only lines while keeping recipe text intact', () => {
+    const caption = `Creamy Garlic Pasta: boil 8 oz rigatoni, melt 3 tbsp butter, whisk in 1 cup heavy cream. #fyp #pasta #dinner #easyrecipes
+#foodtok #viral`;
+    expect(cleanTranscriptText(caption)).toBe(
+      'Creamy Garlic Pasta: boil 8 oz rigatoni, melt 3 tbsp butter, whisk in 1 cup heavy cream.',
+    );
+  });
+});
+
+describe('resolveShortVideoUrl', () => {
+  it('leaves standard non-short URLs unchanged without fetching', async () => {
+    const mockFetch = vi.fn<typeof fetch>();
+    const url = 'https://www.tiktok.com/@chef/video/7123456789';
+    const resolved = await resolveShortVideoUrl(url, mockFetch);
+    expect(resolved).toBe(url);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('resolves vm.tiktok.com short links to the canonical video URL', async () => {
+    const canonical = 'https://www.tiktok.com/@chef/video/7123456789';
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: canonical,
+      body: null,
+    } as Response);
+
+    const resolved = await resolveShortVideoUrl(
+      'https://vm.tiktok.com/ZM12345/',
+      mockFetch,
+    );
+    expect(resolved).toBe(canonical);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('parseTikTokHtmlMeta & fetchTikTokFallback', () => {
+  it('parses og:title, og:description, and og:image regardless of attribute order', () => {
+    const html = `
+      <html><head>
+        <meta content="Garlic Butter Steak Bites" property="og:title" />
+        <meta name="description" content="Seared steak bites with 3 tbsp butter, 4 cloves garlic, and fresh parsley." />
+        <meta property="og:image" content="https://p16-sign.tiktokcdn-us.com/thumb.jpg" />
+      </head></html>
+    `;
+    expect(parseTikTokHtmlMeta(html)).toEqual({
+      title: 'Garlic Butter Steak Bites',
+      description:
+        'Seared steak bites with 3 tbsp butter, 4 cloves garlic, and fresh parsley.',
+      thumbnailUrl: 'https://p16-sign.tiktokcdn-us.com/thumb.jpg',
+    });
+  });
+
+  it('combines TikTok oEmbed title with HTML og:image and og:description', async () => {
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const target = String(input);
+      if (target.includes('/oembed')) {
+        return new Response(
+          JSON.stringify({
+            title: 'One-Pan Honey Garlic Salmon #fyp #viral',
+            author_name: 'ChefTest',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        `<html><head>
+          <meta property="og:description" content="1 lb salmon, 2 tbsp honey, 3 tbsp soy sauce, 4 cloves minced garlic." />
+          <meta property="og:image" content="https://p16-sign.tiktokcdn-us.com/salmon.jpg" />
+        </head></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      );
+    });
+
+    const result = await fetchTikTokFallback(
+      'https://www.tiktok.com/@cheftest/video/123456',
+      mockFetch,
+    );
+    expect(result).toEqual({
+      title: 'One-Pan Honey Garlic Salmon',
+      description: '1 lb salmon, 2 tbsp honey, 3 tbsp soy sauce, 4 cloves minced garlic.',
+      transcript: '',
+      thumbnailUrl: 'https://p16-sign.tiktokcdn-us.com/salmon.jpg',
+    });
+  });
+
+  it('returns null when combined TikTok fallback text is under 30 chars', async () => {
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const target = String(input);
+      if (target.includes('/oembed')) {
+        return new Response(JSON.stringify({ title: 'Yum!' }), { status: 200 });
+      }
+      return new Response('<html><head></head></html>', { status: 200 });
+    });
+
+    const result = await fetchTikTokFallback(
+      'https://www.tiktok.com/@cheftest/video/999',
+      mockFetch,
+    );
+    expect(result).toBeNull();
   });
 });

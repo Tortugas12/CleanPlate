@@ -1,3 +1,5 @@
+import { decodeHtmlEntities as decodeJsonLdEntities } from '@/domain/jsonld';
+import { assertSafePublicUrl } from '@/server/extract/ssrf';
 import {
   getTheMealDbRecommendations,
   resetTheMealDbCacheForTests,
@@ -150,6 +152,14 @@ const BLOCKED_DOMAIN_PATTERNS: RegExp[] = [
   /(^|\.)duckduckgo\.com$/i,
 ];
 
+const LISTICLE_TITLE_PATTERNS: RegExp[] = [
+  /^\s*(?:the\s+|top\s+|best\s+)?\d+\+?\s+(?:easy|best|quick|healthy|simple|delicious|cheap|favorite|amazing|ultimate|weeknight|comfort|family|dinner|lunch|breakfast|meal|meals|recipe|recipes|dish|dishes|food|foods|snack|snacks|dessert|desserts|ways|ideas|things)\b/i,
+  /\b\d+\+?\s+(?:meals|recipes|dinners|lunches|breakfasts|ideas|dishes)\s+(?:for|to|that|you|under|in)\b/i,
+];
+
+const LISTICLE_URL_PATH_REGEX =
+  /(?:^|\/)(?:roundup|roundups|meal-ideas|dinner-ideas|recipe-ideas|collections?|galleries|gallery|slideshows?|lists?|best-[^/]+-recipes|meal-prep-ideas)(?:\/|$)/i;
+
 const TRACKING_PARAM_EXACT = new Set([
   'fbclid',
   'gclid',
@@ -168,6 +178,10 @@ const DDG_MIN_INTERVAL_MS = 1500;
 const SEARXNG_TIMEOUT_MS = 8000;
 const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
+const ENRICH_CONCURRENCY = 5;
+const ENRICH_MAX_ITEMS = 10;
+const ENRICH_TIMEOUT_MS = 2500;
+const ENRICH_MAX_BYTES = 64 * 1024;
 
 interface CacheEntry {
   items: DiscoverResultItem[];
@@ -276,6 +290,47 @@ export function isBlockedRecipeDomain(hostname: string): boolean {
   return BLOCKED_DOMAIN_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
+export function isListicleOrRoundup(title: string, url: string): boolean {
+  const cleanTitle = decodeHtmlEntities(title).replace(/\s+/g, ' ').trim();
+  if (
+    cleanTitle &&
+    LISTICLE_TITLE_PATTERNS.some((pattern) => pattern.test(cleanTitle))
+  ) {
+    return true;
+  }
+
+  try {
+    const parsed = new URL(url);
+    if (LISTICLE_URL_PATH_REGEX.test(parsed.pathname)) {
+      return true;
+    }
+  } catch {
+    if (LISTICLE_URL_PATH_REGEX.test(url)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function toValidHttpUrl(
+  candidate: unknown,
+  baseUrl?: string,
+): string | null {
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function buildRecipeSearchQuery(rawQuery: string): string {
   const trimmed = rawQuery.trim().replace(/\s+/g, ' ');
   if (!trimmed) return '';
@@ -381,9 +436,13 @@ export function filterAndDedupeResults(
     const title = decodeHtmlEntities(item.title).replace(/\s+/g, ' ').trim();
     if (!title) continue;
 
+    if (isListicleOrRoundup(title, item.url)) continue;
+
     const snippet = decodeHtmlEntities(item.snippet ?? '')
       .replace(/\s+/g, ' ')
       .trim();
+
+    const validImageUrl = toValidHttpUrl(item.imageUrl);
 
     seen.add(normalizedUrl);
     results.push({
@@ -392,7 +451,7 @@ export function filterAndDedupeResults(
       normalizedUrl,
       domain,
       snippet,
-      ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
+      ...(validImageUrl ? { imageUrl: validImageUrl } : {}),
     });
 
     if (results.length >= limit) break;
@@ -409,19 +468,32 @@ export function mapSearxngResults(
   const results = (payload as { results?: unknown }).results;
   if (!Array.isArray(results)) return [];
 
-  const mapped: Array<{ title: string; url: string; snippet: string }> = [];
+  const mapped: Array<{
+    title: string;
+    url: string;
+    snippet: string;
+    imageUrl?: string;
+  }> = [];
   for (const entry of results) {
     if (!entry || typeof entry !== 'object') continue;
     const row = entry as {
       title?: unknown;
       url?: unknown;
       content?: unknown;
+      img_src?: unknown;
+      thumbnail_src?: unknown;
+      thumbnail?: unknown;
     };
     if (typeof row.title === 'string' && typeof row.url === 'string') {
+      const candidateImg =
+        toValidHttpUrl(row.img_src) ??
+        toValidHttpUrl(row.thumbnail_src) ??
+        toValidHttpUrl(row.thumbnail);
       mapped.push({
         title: row.title,
         url: row.url,
         snippet: typeof row.content === 'string' ? row.content : '',
+        ...(candidateImg ? { imageUrl: candidateImg } : {}),
       });
     }
   }
@@ -457,6 +529,293 @@ export function mapBraveResults(
   }
 
   return filterAndDedupeResults(mapped, limit);
+}
+
+export interface PageRecipeMetadata {
+  hasRecipeSchema: boolean;
+  hasItemListSchema: boolean;
+  pageTitle: string | null;
+  imageUrl: string | null;
+}
+
+function hasSchemaType(typeVal: unknown, targetType: string): boolean {
+  if (typeof typeVal === 'string') {
+    return typeVal === targetType || typeVal.endsWith(`/${targetType}`);
+  }
+  if (Array.isArray(typeVal)) {
+    return typeVal.some((t) => hasSchemaType(t, targetType));
+  }
+  return false;
+}
+
+function extractImageFromSchemaField(
+  field: unknown,
+  pageUrl: string,
+): string | null {
+  if (typeof field === 'string') {
+    return toValidHttpUrl(field, pageUrl);
+  }
+  if (Array.isArray(field)) {
+    for (const item of field) {
+      const found = extractImageFromSchemaField(item, pageUrl);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (field && typeof field === 'object') {
+    const obj = field as Record<string, unknown>;
+    return (
+      toValidHttpUrl(obj.url, pageUrl) ??
+      toValidHttpUrl(obj.contentUrl, pageUrl)
+    );
+  }
+  return null;
+}
+
+function inspectJsonLdNode(
+  node: unknown,
+  pageUrl: string,
+  acc: {
+    hasRecipeSchema: boolean;
+    hasItemListSchema: boolean;
+    recipeImageUrl: string | null;
+  },
+): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) inspectJsonLdNode(item, pageUrl, acc);
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  if (hasSchemaType(record['@type'], 'Recipe')) {
+    acc.hasRecipeSchema = true;
+    if (!acc.recipeImageUrl) {
+      acc.recipeImageUrl = extractImageFromSchemaField(record.image, pageUrl);
+    }
+  } else if (hasSchemaType(record['@type'], 'ItemList')) {
+    acc.hasItemListSchema = true;
+  }
+
+  if (Array.isArray(record['@graph'])) {
+    inspectJsonLdNode(record['@graph'], pageUrl, acc);
+  }
+
+  for (const val of Object.values(record)) {
+    if (val && typeof val === 'object') {
+      inspectJsonLdNode(val, pageUrl, acc);
+    }
+  }
+}
+
+function extractHtmlMetaImage(
+  html: string,
+  pageUrl: string,
+): string | null {
+  const metaKeys = ['og:image', 'twitter:image', 'twitter:image:src'];
+  for (const key of metaKeys) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const patterns = [
+      new RegExp(
+        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`,
+        'i',
+      ),
+      new RegExp(
+        `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`,
+        'i',
+      ),
+    ];
+    for (const pattern of patterns) {
+      const match = pattern.exec(html);
+      if (match?.[1]) {
+        const decoded = decodeJsonLdEntities(match[1]).trim();
+        const valid = toValidHttpUrl(decoded, pageUrl);
+        if (valid) return valid;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractRecipeMetadataFromHtml(
+  html: string,
+  pageUrl: string,
+): PageRecipeMetadata {
+  const canonicalMatch =
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i.exec(html) ??
+    /<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i.exec(html);
+  const effectiveBaseUrl =
+    (canonicalMatch?.[1] && toValidHttpUrl(canonicalMatch[1], pageUrl)) ||
+    pageUrl;
+
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const pageTitle = titleMatch?.[1]
+    ? stripTagsAndNormalizeSpace(titleMatch[1]) || null
+    : null;
+
+  const jsonLdState = {
+    hasRecipeSchema: false,
+    hasItemListSchema: false,
+    recipeImageUrl: null as string | null,
+  };
+
+  const scriptRegex =
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    const rawJson = match[1]?.trim();
+    if (!rawJson) continue;
+    try {
+      const parsed: unknown = JSON.parse(rawJson);
+      inspectJsonLdNode(parsed, effectiveBaseUrl, jsonLdState);
+    } catch {
+      // Truncated or malformed JSON-LD in bounded 64KB chunk; ignore gracefully
+    }
+  }
+
+  const imageUrl =
+    jsonLdState.recipeImageUrl ?? extractHtmlMetaImage(html, effectiveBaseUrl);
+
+  return {
+    hasRecipeSchema: jsonLdState.hasRecipeSchema,
+    hasItemListSchema: jsonLdState.hasItemListSchema,
+    pageTitle,
+    imageUrl,
+  };
+}
+
+async function readBoundedHtml(
+  res: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!res.body) {
+    const full = await res.text();
+    return full.slice(0, maxBytes);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let output = '';
+  let received = 0;
+
+  try {
+    while (received < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - received;
+      const chunk =
+        value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      output += decoder.decode(chunk, { stream: true });
+      received += chunk.byteLength;
+      if (received >= maxBytes) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+
+  output += decoder.decode();
+  return output;
+}
+
+export async function enrichSearchResults(
+  items: DiscoverResultItem[],
+  fetchFn: typeof fetch = fetch,
+): Promise<DiscoverResultItem[]> {
+  if (items.length === 0) return items;
+
+  const targetCount = Math.min(items.length, ENRICH_MAX_ITEMS);
+  const enrichedMeta: Array<{
+    item: DiscoverResultItem;
+    hasRecipeSchema: boolean;
+    drop: boolean;
+    originalIndex: number;
+  }> = items.map((item, idx) => ({
+    item,
+    hasRecipeSchema: false,
+    drop: false,
+    originalIndex: idx,
+  }));
+
+  let cursor = 0;
+  async function worker(): Promise<void> {
+    while (cursor < targetCount) {
+      const idx = cursor++;
+      const entry = enrichedMeta[idx];
+      if (!entry) continue;
+
+      if (entry.item.domain === 'themealdb.com') {
+        entry.hasRecipeSchema = true;
+        continue;
+      }
+
+      try {
+        const safeUrl = await assertSafePublicUrl(entry.item.url);
+        const res = await fetchFn(safeUrl.toString(), {
+          method: 'GET',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (compatible; CleanPlate/1.0; +https://github.com/Tortugas12/CleanPlate)',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS),
+        });
+
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          continue;
+        }
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (
+          contentType &&
+          !contentType.includes('text/html') &&
+          !contentType.includes('application/xhtml+xml')
+        ) {
+          await res.body?.cancel().catch(() => undefined);
+          continue;
+        }
+
+        const html = await readBoundedHtml(res, ENRICH_MAX_BYTES);
+        const meta = extractRecipeMetadataFromHtml(html, res.url || entry.item.url);
+
+        if (
+          !meta.hasRecipeSchema &&
+          (meta.hasItemListSchema ||
+            (meta.pageTitle &&
+              isListicleOrRoundup(meta.pageTitle, entry.item.url)))
+        ) {
+          entry.drop = true;
+          continue;
+        }
+
+        entry.hasRecipeSchema = meta.hasRecipeSchema;
+        if (meta.imageUrl) {
+          entry.item = {
+            ...entry.item,
+            imageUrl: meta.imageUrl,
+          };
+        }
+      } catch {
+        // Keep original search item if enrichment times out or fails
+      }
+    }
+  }
+
+  const workerCount = Math.min(ENRICH_CONCURRENCY, targetCount);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  const kept = enrichedMeta.filter((e) => !e.drop);
+  kept.sort((a, b) => {
+    const scoreA =
+      (a.hasRecipeSchema ? 2 : 0) + (a.item.imageUrl ? 1 : 0);
+    const scoreB =
+      (b.hasRecipeSchema ? 2 : 0) + (b.item.imageUrl ? 1 : 0);
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return kept.map((e) => e.item);
 }
 
 function getCachedEntry(key: string): CacheEntry | null {
@@ -650,6 +1009,7 @@ export async function searchRecipes(options: {
   isPreset?: boolean;
   refresh?: boolean;
   limit?: number;
+  enrich?: boolean;
   fetchFn?: typeof fetch;
 }): Promise<DiscoverSearchOutcome> {
   const effectiveQuery = buildRecipeSearchQuery(options.query);
@@ -662,6 +1022,7 @@ export async function searchRecipes(options: {
   }
 
   const limit = options.limit ?? 15;
+  const shouldEnrich = options.enrich ?? true;
   const cacheKey = `${options.isPreset ? 'preset' : 'query'}:${effectiveQuery.toLowerCase()}:${limit}`;
 
   if (!options.refresh) {
@@ -690,8 +1051,11 @@ export async function searchRecipes(options: {
       fetchFn,
     );
     if (searxItems !== null) {
+      const enriched = shouldEnrich
+        ? await enrichSearchResults(searxItems, fetchFn)
+        : searxItems;
       setCachedEntry(cacheKey, {
-        items: searxItems,
+        items: enriched,
         provider: 'searxng',
         expiresAt: Date.now() + ttlMs,
       });
@@ -699,7 +1063,7 @@ export async function searchRecipes(options: {
         ok: true,
         provider: 'searxng',
         cached: false,
-        items: searxItems,
+        items: enriched,
       };
     }
   }
@@ -713,8 +1077,11 @@ export async function searchRecipes(options: {
       fetchFn,
     );
     if (braveItems !== null) {
+      const enriched = shouldEnrich
+        ? await enrichSearchResults(braveItems, fetchFn)
+        : braveItems;
       setCachedEntry(cacheKey, {
-        items: braveItems,
+        items: enriched,
         provider: 'brave',
         expiresAt: Date.now() + ttlMs,
       });
@@ -722,7 +1089,7 @@ export async function searchRecipes(options: {
         ok: true,
         provider: 'brave',
         cached: false,
-        items: braveItems,
+        items: enriched,
       };
     }
   }
@@ -730,8 +1097,11 @@ export async function searchRecipes(options: {
   // 3. DuckDuckGo (HTML + Lite fallback)
   const ddgResult = await queryDuckDuckGo(effectiveQuery, limit, fetchFn);
   if (ddgResult.ok) {
+    const enriched = shouldEnrich
+      ? await enrichSearchResults(ddgResult.items, fetchFn)
+      : ddgResult.items;
     setCachedEntry(cacheKey, {
-      items: ddgResult.items,
+      items: enriched,
       provider: 'duckduckgo',
       expiresAt: Date.now() + ttlMs,
     });
@@ -740,7 +1110,7 @@ export async function searchRecipes(options: {
       ok: true,
       provider: 'duckduckgo',
       cached: false,
-      items: ddgResult.items,
+      items: enriched,
     };
   }
 
@@ -770,9 +1140,11 @@ export async function searchRecipes(options: {
 export async function getDiscoverRecommendations(options?: {
   refresh?: boolean;
   perSectionLimit?: number;
+  enrich?: boolean;
   fetchFn?: typeof fetch;
 }): Promise<DiscoverRecommendationsOutcome> {
   const perSectionLimit = options?.perSectionLimit ?? 5;
+  const shouldEnrich = options?.enrich ?? true;
   const fetchFn = options?.fetchFn ?? fetch;
   const searxngUrl = process.env.SEARXNG_URL?.trim();
   const braveApiKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
@@ -866,9 +1238,12 @@ export async function getDiscoverRecommendations(options?: {
     }
 
     if (shelfItems !== null && shelfProvider) {
+      const enriched = shouldEnrich
+        ? await enrichSearchResults(shelfItems, fetchFn)
+        : shelfItems;
       provider = shelfProvider;
       setCachedEntry(cacheKey, {
-        items: shelfItems,
+        items: enriched,
         provider: shelfProvider,
         expiresAt: Date.now() + PRESET_TTL_MS,
       });
@@ -876,7 +1251,7 @@ export async function getDiscoverRecommendations(options?: {
         id: shelf.id,
         title: shelf.title,
         query: shelf.query,
-        items: shelfItems,
+        items: enriched,
       });
       continue;
     }
