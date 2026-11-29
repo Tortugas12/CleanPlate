@@ -6,11 +6,15 @@ import {
 } from '@/domain/types';
 import { guessAisle, type ExtractedRecipeDraft } from '@/domain/jsonld';
 
-export const DEFAULT_OLLAMA_MODEL = 'qwen2.5:1.5b';
+export const DEFAULT_OLLAMA_MODEL = 'qwen2.5:3b';
 export const DEFAULT_OLLAMA_KEEP_ALIVE = -1;
-export const DEFAULT_OLLAMA_MAX_INPUT_CHARS = 3500;
-export const DEFAULT_OLLAMA_NUM_PREDICT = 1024;
-export const DEFAULT_OLLAMA_TIMEOUT_MS = 180_000;
+export const DEFAULT_OLLAMA_MAX_INPUT_CHARS = 6000;
+export const DEFAULT_OLLAMA_NUM_PREDICT = 2048;
+export const DEFAULT_OLLAMA_STALL_TIMEOUT_MS = 60_000;
+export const DEFAULT_OLLAMA_TIMEOUT_MS = 300_000;
+
+const PROGRESS_THROTTLE_MS = 250;
+const PROGRESS_TOKEN_STEP = 10;
 
 function parseClampedIntEnv(
   name: string,
@@ -46,8 +50,8 @@ export function getOllamaMaxInputChars(): number {
   return parseClampedIntEnv(
     'OLLAMA_MAX_INPUT_CHARS',
     DEFAULT_OLLAMA_MAX_INPUT_CHARS,
-    1000,
-    12000,
+    1500,
+    15000,
   );
 }
 
@@ -55,8 +59,17 @@ export function getOllamaNumPredict(): number {
   return parseClampedIntEnv(
     'OLLAMA_NUM_PREDICT',
     DEFAULT_OLLAMA_NUM_PREDICT,
-    256,
+    512,
     4096,
+  );
+}
+
+export function getOllamaStallTimeoutMs(): number {
+  return parseClampedIntEnv(
+    'OLLAMA_STALL_TIMEOUT_MS',
+    DEFAULT_OLLAMA_STALL_TIMEOUT_MS,
+    15_000,
+    180_000,
   );
 }
 
@@ -91,17 +104,21 @@ export function computeDynamicNumCtx(
 
   if (needed <= 2048) return 2048;
   if (needed <= 3072) return 3072;
-  return 4096;
+  if (needed <= 4096) return 4096;
+  return 6144;
 }
 
-const RECIPE_SYSTEM_PROMPT = `Extract a clean recipe JSON from the user's text. Ignore ads, sponsorships, and filler.
+const RECIPE_SYSTEM_PROMPT = `Extract a complete, accurate recipe JSON from the user's text. Ignore ads, sponsorships, personal anecdotes, and filler.
+Completeness rules:
+- Extract EVERY ingredient mentioned anywhere in the recipe, including oils, butter, salt, pepper, spices, seasonings, sauces, broths, marinades, and garnishes. Do not omit or merge distinct ingredients.
+- Extract EVERY preparation and cooking step in exact chronological order, preserving temperatures, pan sizes, timing cues, and visual doneness cues without summarizing, merging, or omitting details.
 Fields:
 - title: concise recipe title (string)
 - servings: positive number (default 4)
 - prepMinutes: integer or null
 - cookMinutes: integer or null
 - ingredients: [{ quantity: number|null (convert fractions to decimals), unit: string|null (e.g. tsp, tbsp, cup, oz, fl oz, lb, g, kg, ml, L, clove, can, pinch), name: string, notes: string|null, aisle: "Produce"|"Dairy & Eggs"|"Meat & Seafood"|"Bakery"|"Pantry & Dry Goods"|"Spices"|"Frozen"|"Other" }]
-- steps: ordered array of clear, concise cooking step strings
+- steps: ordered array of clear, complete cooking step strings
 - tags: up to 5 short lowercase tags
 - notes: short tip or null
 Return ONLY valid JSON matching the schema.`;
@@ -166,113 +183,314 @@ export interface OllamaChatMessage {
   content: string;
 }
 
+export interface OllamaProgressInfo {
+  phase: 'loading' | 'generating';
+  tokensGenerated: number;
+  elapsedMs: number;
+  model: string;
+}
+
+export interface OllamaChatOptions {
+  timeoutMs?: number;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (info: OllamaProgressInfo) => void;
+}
+
 export interface OllamaChatResult {
   content: string;
   durationMs: number;
   model: string;
+  tokensGenerated: number;
 }
 
-interface OllamaChatResponse {
+interface OllamaStreamChunk {
   message?: { content?: string };
+  done?: boolean;
   total_duration?: number;
   load_duration?: number;
   eval_count?: number;
+  error?: string;
+}
+
+function createAbortError(message = 'Extraction cancelled'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
 }
 
 export async function callOllamaChatDetailed(
   messages: OllamaChatMessage[],
   formatSchema: Record<string, unknown> = RECIPE_JSON_SCHEMA,
-  timeoutMs?: number,
+  timeoutMsOrOptions?: number | OllamaChatOptions,
 ): Promise<OllamaChatResult> {
+  const options: OllamaChatOptions =
+    typeof timeoutMsOrOptions === 'number'
+      ? { timeoutMs: timeoutMsOrOptions }
+      : (timeoutMsOrOptions ?? {});
+
   const baseUrl = getOllamaBaseUrl();
   const model = getOllamaModel();
   const keepAlive = getOllamaKeepAlive();
   const numPredict = getOllamaNumPredict();
   const numCtx = computeDynamicNumCtx(messages, numPredict);
-  const effectiveTimeoutMs = timeoutMs ?? getOllamaTimeoutMs();
+  const effectiveTimeoutMs = options.timeoutMs ?? getOllamaTimeoutMs();
+  const effectiveStallTimeoutMs =
+    options.stallTimeoutMs ?? getOllamaStallTimeoutMs();
   const startedAt = Date.now();
 
-  let res: Response;
-  try {
-    res = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        stream: false,
-        think: false,
-        keep_alive: keepAlive,
-        options: {
-          temperature: 0,
-          num_ctx: numCtx,
-          num_predict: numPredict,
-          repeat_penalty: 1.1,
-        },
-        messages,
-        format: formatSchema,
-      }),
-      signal: AbortSignal.timeout(effectiveTimeoutMs),
-    });
-  } catch (err) {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  options.onProgress?.({
+    phase: 'loading',
+    tokensGenerated: 0,
+    elapsedMs: 0,
+    model,
+  });
+
+  const controller = new AbortController();
+  let abortReason: 'none' | 'caller' | 'overall_timeout' | 'stall_timeout' =
+    'none';
+
+  const onCallerAbort = () => {
+    if (abortReason === 'none') {
+      abortReason = 'caller';
+      controller.abort();
+    }
+  };
+  options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  const overallTimer = setTimeout(() => {
+    if (abortReason === 'none') {
+      abortReason = 'overall_timeout';
+      controller.abort();
+    }
+  }, effectiveTimeoutMs);
+
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (abortReason === 'none') {
+        abortReason = 'stall_timeout';
+        controller.abort();
+      }
+    }, effectiveStallTimeoutMs);
+  };
+
+  resetStallTimer();
+
+  const mapAbortOrNetworkError = (err: unknown): Error => {
     const elapsedMs = Date.now() - startedAt;
+    if (abortReason === 'caller') {
+      return createAbortError('Extraction cancelled by user');
+    }
+    if (abortReason === 'stall_timeout') {
+      console.error(
+        `[ollama] stream stalled for model=${model} after ${elapsedMs}ms (stallTimeout=${effectiveStallTimeoutMs}ms)`,
+      );
+      return new Error(
+        `Local Ollama AI stalled for ${Math.round(effectiveStallTimeoutMs / 1000)}s without generating tokens while running "${model}". Try raising OLLAMA_STALL_TIMEOUT_MS or using a smaller OLLAMA_MODEL.`,
+      );
+    }
     const isTimeout =
-      err instanceof Error &&
-      (err.name === 'TimeoutError' || err.name === 'AbortError');
+      abortReason === 'overall_timeout' ||
+      (err instanceof Error &&
+        (err.name === 'TimeoutError' || err.name === 'AbortError'));
     console.error(`[ollama] request failed for model=${model} after ${elapsedMs}ms`, {
       isTimeout,
       name: err instanceof Error ? err.name : 'UnknownError',
       message: err instanceof Error ? err.message : String(err),
     });
     if (isTimeout) {
-      throw new Error(
-        `Local Ollama AI timed out after ${Math.round(effectiveTimeoutMs / 1000)}s while running "${model}". Try setting a smaller OLLAMA_MODEL (e.g. qwen2.5:1.5b), lowering OLLAMA_MAX_INPUT_CHARS, or raising OLLAMA_TIMEOUT_MS.`,
+      return new Error(
+        `Local Ollama AI timed out after ${Math.round(effectiveTimeoutMs / 1000)}s while running "${model}". Try setting a smaller OLLAMA_MODEL, lowering OLLAMA_MAX_INPUT_CHARS, or raising OLLAMA_TIMEOUT_MS.`,
       );
     }
-    throw new Error(
+    return new Error(
       `Could not reach local Ollama AI at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
     );
-  }
+  };
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    console.error(
-      `[ollama] HTTP ${res.status} for model=${model} after ${Date.now() - startedAt}ms: ${errText.slice(0, 500)}`,
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          think: false,
+          keep_alive: keepAlive,
+          options: {
+            temperature: 0,
+            num_ctx: numCtx,
+            num_predict: numPredict,
+            repeat_penalty: 1.1,
+          },
+          messages,
+          format: formatSchema,
+        }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw mapAbortOrNetworkError(err);
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.error(
+        `[ollama] HTTP ${res.status} for model=${model} after ${Date.now() - startedAt}ms: ${errText.slice(0, 500)}`,
+      );
+      throw new Error(
+        `Ollama request failed (${res.status}): ${errText.slice(0, 200) || res.statusText}`,
+      );
+    }
+
+    let accumulatedContent = '';
+    let tokensGenerated = 0;
+    let lastEmitAt = 0;
+    let lastEmitTokens = 0;
+    let totalDurationNs: number | undefined;
+    let loadDurationNs: number | undefined;
+    let finalEvalCount: number | undefined;
+
+    const processLine = (rawLine: string) => {
+      const trimmedLine = rawLine.trim();
+      if (!trimmedLine) return;
+
+      let chunk: OllamaStreamChunk;
+      try {
+        chunk = JSON.parse(trimmedLine) as OllamaStreamChunk;
+      } catch {
+        return;
+      }
+
+      if (chunk.error) {
+        throw new Error(`Ollama error: ${chunk.error}`);
+      }
+
+      const piece = chunk.message?.content;
+      if (typeof piece === 'string' && piece.length > 0) {
+        accumulatedContent += piece;
+        tokensGenerated += 1;
+
+        const now = Date.now();
+        if (
+          tokensGenerated === 1 ||
+          tokensGenerated - lastEmitTokens >= PROGRESS_TOKEN_STEP ||
+          now - lastEmitAt >= PROGRESS_THROTTLE_MS
+        ) {
+          lastEmitAt = now;
+          lastEmitTokens = tokensGenerated;
+          options.onProgress?.({
+            phase: 'generating',
+            tokensGenerated,
+            elapsedMs: now - startedAt,
+            model,
+          });
+        }
+      }
+
+      if (chunk.done) {
+        if (typeof chunk.total_duration === 'number') {
+          totalDurationNs = chunk.total_duration;
+        }
+        if (typeof chunk.load_duration === 'number') {
+          loadDurationNs = chunk.load_duration;
+        }
+        if (typeof chunk.eval_count === 'number') {
+          finalEvalCount = chunk.eval_count;
+          tokensGenerated = chunk.eval_count;
+        }
+      }
+    };
+
+    if (res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetStallTimer();
+          if (!value) continue;
+
+          buffer += decoder.decode(value, { stream: true });
+          let newlineIdx = buffer.indexOf('\n');
+          while (newlineIdx !== -1) {
+            const line = buffer.slice(0, newlineIdx);
+            buffer = buffer.slice(newlineIdx + 1);
+            processLine(line);
+            newlineIdx = buffer.indexOf('\n');
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          processLine(buffer);
+        }
+      } catch (err) {
+        await reader.cancel().catch(() => undefined);
+        if (err instanceof Error && err.message.startsWith('Ollama error:')) {
+          throw err;
+        }
+        throw mapAbortOrNetworkError(err);
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const text = await res.text();
+      for (const line of text.split(/\r?\n/)) {
+        processLine(line);
+      }
+    }
+
+    const durationMs =
+      typeof totalDurationNs === 'number'
+        ? Math.round(totalDurationNs / 1_000_000)
+        : Date.now() - startedAt;
+    const loadDurationMs =
+      typeof loadDurationNs === 'number'
+        ? Math.round(loadDurationNs / 1_000_000)
+        : null;
+
+    console.info(
+      `[ollama] completed model=${model} num_ctx=${numCtx} num_predict=${numPredict} duration=${durationMs}ms` +
+        (loadDurationMs !== null ? ` load_duration=${loadDurationMs}ms` : '') +
+        (typeof finalEvalCount === 'number'
+          ? ` eval_tokens=${finalEvalCount}`
+          : ` chunks=${tokensGenerated}`),
     );
-    throw new Error(
-      `Ollama request failed (${res.status}): ${errText.slice(0, 200) || res.statusText}`,
-    );
+
+    const content = accumulatedContent.trim();
+    if (!content) {
+      console.error(`[ollama] empty response content for model=${model}`);
+      throw new Error('Ollama returned an empty response');
+    }
+
+    return { content, durationMs, model, tokensGenerated };
+  } finally {
+    clearTimeout(overallTimer);
+    if (stallTimer) clearTimeout(stallTimer);
+    options.signal?.removeEventListener('abort', onCallerAbort);
   }
-
-  const data = (await res.json()) as OllamaChatResponse;
-  const durationMs =
-    typeof data.total_duration === 'number'
-      ? Math.round(data.total_duration / 1_000_000)
-      : Date.now() - startedAt;
-  const loadDurationMs =
-    typeof data.load_duration === 'number'
-      ? Math.round(data.load_duration / 1_000_000)
-      : null;
-
-  console.info(
-    `[ollama] completed model=${model} num_ctx=${numCtx} num_predict=${numPredict} duration=${durationMs}ms` +
-      (loadDurationMs !== null ? ` load_duration=${loadDurationMs}ms` : '') +
-      (typeof data.eval_count === 'number' ? ` eval_tokens=${data.eval_count}` : ''),
-  );
-
-  const content = data.message?.content?.trim();
-  if (!content) {
-    console.error(`[ollama] empty response content for model=${model}`);
-    throw new Error('Ollama returned an empty response');
-  }
-  return { content, durationMs, model };
 }
 
 export async function callOllamaChat(
   messages: OllamaChatMessage[],
   formatSchema: Record<string, unknown> = RECIPE_JSON_SCHEMA,
-  timeoutMs?: number,
+  timeoutMsOrOptions?: number | OllamaChatOptions,
 ): Promise<string> {
-  const result = await callOllamaChatDetailed(messages, formatSchema, timeoutMs);
+  const result = await callOllamaChatDetailed(
+    messages,
+    formatSchema,
+    timeoutMsOrOptions,
+  );
   return result.content;
 }
 
@@ -311,10 +529,17 @@ function toExtractedDraft(
   };
 }
 
+export interface ExtractRecipeOllamaOptions {
+  onProgress?: (info: OllamaProgressInfo) => void;
+  onValidating?: () => void;
+  signal?: AbortSignal;
+}
+
 export async function extractRecipeWithOllama(
   cleanedSourceText: string,
   remoteImageUrl: string | null = null,
   onTiming?: (meta: { ollamaMs: number; model: string }) => void,
+  options?: ExtractRecipeOllamaOptions,
 ): Promise<ExtractedRecipeDraft> {
   const maxChars = getOllamaMaxInputChars();
   const trimmed = cleanedSourceText.trim().slice(0, maxChars);
@@ -333,9 +558,14 @@ export async function extractRecipeWithOllama(
 
   // Initial attempt + at most 1 corrective retry with validation feedback
   for (let attempt = 0; attempt < 2; attempt++) {
-    const chatResult = await callOllamaChatDetailed(messages);
+    const chatResult = await callOllamaChatDetailed(messages, RECIPE_JSON_SCHEMA, {
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+    });
     totalOllamaMs += chatResult.durationMs;
     lastModel = chatResult.model;
+
+    options?.onValidating?.();
 
     try {
       const json: unknown = JSON.parse(chatResult.content);

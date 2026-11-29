@@ -1,17 +1,27 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assertSafePublicUrl } from './extract/pipeline';
+import { readBoundedBytes, safeFetch } from './http/safeFetch';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
 
-const CONTENT_TYPE_EXT: Record<string, string> = {
-  'image/jpeg': '.jpg',
-  'image/jpg': '.jpg',
-  'image/png': '.png',
-  'image/webp': '.webp',
-  'image/avif': '.avif',
-};
+const IMAGE_MIME_TABLE = [
+  { mime: 'image/jpeg', ext: '.jpg', aliases: ['image/jpg'] },
+  { mime: 'image/png', ext: '.png', aliases: [] },
+  { mime: 'image/webp', ext: '.webp', aliases: [] },
+  { mime: 'image/avif', ext: '.avif', aliases: [] },
+] as const;
+
+const MIME_TO_EXT = new Map<string, string>();
+const EXT_TO_MIME = new Map<string, string>();
+
+for (const entry of IMAGE_MIME_TABLE) {
+  MIME_TO_EXT.set(entry.mime, entry.ext);
+  for (const alias of entry.aliases) {
+    MIME_TO_EXT.set(alias, entry.ext);
+  }
+  EXT_TO_MIME.set(entry.ext, entry.mime);
+}
 
 export function getUploadsDir(): string {
   const dataDir = process.env.DATA_DIR || '/data';
@@ -27,25 +37,37 @@ export async function cacheRemoteImage(
 ): Promise<string | null> {
   if (!remoteUrl || !remoteUrl.trim()) return null;
 
+  const trimmedUrl = remoteUrl.trim();
   try {
-    const safeUrl = await assertSafePublicUrl(remoteUrl.trim());
-    const res = await fetch(safeUrl.toString(), {
-      signal: AbortSignal.timeout(10_000),
+    const { response: res } = await safeFetch(trimmedUrl, {
+      timeoutMs: 10_000,
       headers: {
-        'User-Agent': 'CleanPlate/1.0',
+        Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*',
       },
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      console.warn(
+        `[images] Failed to download remote image (${res.status}): ${trimmedUrl}`,
+      );
+      return null;
+    }
 
     const rawType = (res.headers.get('content-type') || '')
       .split(';')[0]
       ?.trim()
       .toLowerCase();
-    const ext = rawType ? CONTENT_TYPE_EXT[rawType] : undefined;
-    if (!ext) return null;
+    const ext = rawType ? MIME_TO_EXT.get(rawType) : undefined;
+    if (!ext) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
 
-    const arrayBuffer = await res.arrayBuffer();
-    if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
+    const bytes = await readBoundedBytes(res, MAX_IMAGE_BYTES);
+    if (!bytes) {
+      console.warn(
+        `[images] Remote image empty or exceeds ${MAX_IMAGE_BYTES} bytes: ${trimmedUrl}`,
+      );
       return null;
     }
 
@@ -53,17 +75,18 @@ export async function cacheRemoteImage(
     await fs.mkdir(uploadsDir, { recursive: true });
 
     const filename = `${crypto.randomUUID()}${ext}`;
-    await fs.writeFile(path.join(uploadsDir, filename), Buffer.from(arrayBuffer));
+    await fs.writeFile(path.join(uploadsDir, filename), Buffer.from(bytes));
     return filename;
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[images] Error caching remote image (${trimmedUrl}):`,
+      err instanceof Error ? err.message : String(err),
+    );
     return null;
   }
 }
 
 export function getMimeTypeForFilename(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
-  if (ext === '.png') return 'image/png';
-  if (ext === '.webp') return 'image/webp';
-  if (ext === '.avif') return 'image/avif';
-  return 'image/jpeg';
+  return EXT_TO_MIME.get(ext) ?? 'image/jpeg';
 }

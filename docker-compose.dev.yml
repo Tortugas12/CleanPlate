@@ -25,7 +25,7 @@ services:
       # OLLAMA_VULKAN: "true"
       # Keep Flash Attention disabled on Intel iGPU Vulkan to avoid stability/output bugs:
       OLLAMA_FLASH_ATTENTION: "false"
-      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_KEEP_ALIVE: "-1m"
       OLLAMA_NUM_PARALLEL: "1"
     volumes:
       - ollama_data:/root/.ollama
@@ -61,11 +61,12 @@ services:
       DB_PASSWORD: cleanplate-dev-password
       DB_NAME: cleanplate
       OLLAMA_BASE_URL: http://cleanplate-ollama:11434
-      OLLAMA_MODEL: qwen2.5:1.5b
-      OLLAMA_KEEP_ALIVE: "-1"
-      OLLAMA_MAX_INPUT_CHARS: 3500
-      OLLAMA_NUM_PREDICT: 1024
-      OLLAMA_TIMEOUT_MS: 180000
+      OLLAMA_MODEL: qwen2.5:3b
+      OLLAMA_KEEP_ALIVE: "-1m"
+      OLLAMA_MAX_INPUT_CHARS: 6000
+      OLLAMA_NUM_PREDICT: 2048
+      OLLAMA_STALL_TIMEOUT_MS: 60000
+      OLLAMA_TIMEOUT_MS: 300000
       # Optional self-hosted SearXNG URL (e.g. http://cleanplate-searxng:8080 with --profile searxng)
       SEARXNG_URL: ""
       # Optional Brave Search API key for Discover web search

@@ -14,10 +14,18 @@ interface SessionPayload {
   exp: number;
 }
 
+let warnedFallbackSecret = false;
+
 function getSessionSecret(): string {
   const secret = process.env.SESSION_SECRET;
   if (secret && secret.length >= 16) {
     return secret;
+  }
+  if (process.env.NODE_ENV === 'production' && !warnedFallbackSecret) {
+    warnedFallbackSecret = true;
+    console.warn(
+      '[auth] SESSION_SECRET is unset or shorter than 16 characters in production; falling back to the insecure dev secret. Set a 32+ character SESSION_SECRET immediately.',
+    );
   }
   // Safe fallback for local dev/build only; production Docker sets SESSION_SECRET
   return 'cleanplate-dev-fallback-secret-change-in-production';
@@ -116,30 +124,32 @@ export function generateInviteCode(): string {
   return code;
 }
 
+function getSessionCookieOptions(maxAge: number) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: process.env.COOKIE_SECURE === 'true',
+    path: '/',
+    maxAge,
+  };
+}
+
 export async function setSessionCookie(
   userId: string,
   householdId: string,
 ): Promise<void> {
   const token = createSessionToken(userId, householdId);
   const cookieStore = await cookies();
-  cookieStore.set(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.COOKIE_SECURE === 'true',
-    path: '/',
-    maxAge: SESSION_MAX_AGE_SECONDS,
-  });
+  cookieStore.set(
+    SESSION_COOKIE_NAME,
+    token,
+    getSessionCookieOptions(SESSION_MAX_AGE_SECONDS),
+  );
 }
 
 export async function clearSessionCookie(): Promise<void> {
   const cookieStore = await cookies();
-  cookieStore.set(SESSION_COOKIE_NAME, '', {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.COOKIE_SECURE === 'true',
-    path: '/',
-    maxAge: 0,
-  });
+  cookieStore.set(SESSION_COOKIE_NAME, '', getSessionCookieOptions(0));
 }
 
 export async function getSessionUser(): Promise<AuthUser | null> {
@@ -165,7 +175,7 @@ export async function getSessionUser(): Promise<AuthUser | null> {
     .limit(1);
 
   const user = rows[0];
-  if (!user) return null;
+  if (!user || payload.hid !== user.householdId) return null;
   return user;
 }
 

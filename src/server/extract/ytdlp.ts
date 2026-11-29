@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { decodeHtmlEntities } from '@/domain/jsonld';
-import { assertSafePublicUrl } from './ssrf';
+import { readBoundedText, safeFetch } from '@/server/http/safeFetch';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +21,31 @@ export interface VideoMetadataResult {
   description: string;
   transcript: string;
   thumbnailUrl: string | null;
+}
+
+/**
+ * Combines video metadata for Ollama extraction, prioritizing the full title
+ * and written description (where creators typically list ingredients) before
+ * appending cleaned transcript text up to `maxChars`.
+ */
+export function buildVideoExtractionText(
+  videoData: Pick<VideoMetadataResult, 'title' | 'description' | 'transcript'>,
+  maxChars: number,
+): string {
+  const headerParts = [
+    videoData.title ? `Title: ${videoData.title}` : '',
+    videoData.description ? `Description:\n${videoData.description}` : '',
+  ].filter(Boolean);
+
+  const priorityText = headerParts.join('\n\n').slice(0, maxChars);
+  const separator = priorityText ? '\n\nTranscript:\n' : 'Transcript:\n';
+  const remainingBudget = maxChars - priorityText.length - separator.length;
+
+  if (videoData.transcript && remainingBudget > 40) {
+    return `${priorityText}${separator}${videoData.transcript.slice(0, remainingBudget)}`;
+  }
+
+  return priorityText;
 }
 
 interface ExecFileErrorLike {
@@ -308,71 +333,30 @@ export async function resolveShortVideoUrl(
   if (!isTikTokShortUrl(url)) return url;
 
   try {
-    const safeInitial = await assertSafePublicUrl(url);
-    const headers = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    };
-
-    let res = await fetchFn(safeInitial.toString(), {
+    let { response: res, finalUrl } = await safeFetch(url, {
       method: 'HEAD',
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(SHORT_URL_TIMEOUT_MS),
+      timeoutMs: SHORT_URL_TIMEOUT_MS,
+      fetchFn,
     });
-
-    if (res.status === 405 || !res.url || res.url === safeInitial.toString()) {
-      await res.body?.cancel().catch(() => undefined);
-      res = await fetchFn(safeInitial.toString(), {
-        method: 'GET',
-        headers,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(SHORT_URL_TIMEOUT_MS),
-      });
-    }
     await res.body?.cancel().catch(() => undefined);
 
-    if (res.url && res.url !== safeInitial.toString()) {
-      const safeResolved = await assertSafePublicUrl(res.url);
-      return safeResolved.toString();
+    if (res.status === 405 || finalUrl.toString() === url) {
+      const getResult = await safeFetch(url, {
+        method: 'GET',
+        timeoutMs: SHORT_URL_TIMEOUT_MS,
+        fetchFn,
+      });
+      res = getResult.response;
+      finalUrl = getResult.finalUrl;
+      await res.body?.cancel().catch(() => undefined);
     }
+
+    return finalUrl.toString();
   } catch (err) {
     console.warn(`[yt-dlp:resolve-short-url] could not resolve ${url}:`, err);
   }
 
   return url;
-}
-
-async function readBoundedResponseText(
-  res: Response,
-  maxBytes: number,
-): Promise<string> {
-  if (!res.body) {
-    const full = await res.text();
-    return full.slice(0, maxBytes);
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let result = '';
-  let received = 0;
-
-  try {
-    while (received < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      const remaining = maxBytes - received;
-      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      result += decoder.decode(slice, { stream: true });
-      received += slice.byteLength;
-      if (received >= maxBytes) break;
-    }
-  } finally {
-    await reader.cancel().catch(() => undefined);
-  }
-
-  result += decoder.decode();
-  return result;
 }
 
 function extractMetaContent(html: string, keys: string[]): string | null {
@@ -431,9 +415,10 @@ export async function fetchTikTokFallback(
   // 1. TikTok oEmbed API
   try {
     const oembedUrl = `https://www.tiktok.com/oembed?url=${encodeURIComponent(rawUrl)}`;
-    const res = await fetchFn(oembedUrl, {
+    const { response: res } = await safeFetch(oembedUrl, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(TIKTOK_FALLBACK_TIMEOUT_MS),
+      timeoutMs: TIKTOK_FALLBACK_TIMEOUT_MS,
+      fetchFn,
     });
     if (res.ok) {
       const data = (await res.json()) as {
@@ -450,6 +435,8 @@ export async function fetchTikTokFallback(
       ) {
         oembedThumb = data.thumbnail_url;
       }
+    } else {
+      await res.body?.cancel().catch(() => undefined);
     }
   } catch (err) {
     console.warn(`[yt-dlp:tiktok-oembed] failed for ${rawUrl}:`, err);
@@ -457,20 +444,16 @@ export async function fetchTikTokFallback(
 
   // 2. Bounded HTML <meta> inspection for og:image & og:description
   try {
-    const safeUrl = await assertSafePublicUrl(rawUrl);
-    const res = await fetchFn(safeUrl.toString(), {
+    const { response: res } = await safeFetch(rawUrl, {
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml',
-        'Accept-Language': 'en-US,en;q=0.9',
       },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(TIKTOK_FALLBACK_TIMEOUT_MS),
+      timeoutMs: TIKTOK_FALLBACK_TIMEOUT_MS,
+      fetchFn,
     });
 
     if (res.ok) {
-      const html = await readBoundedResponseText(res, TIKTOK_HTML_MAX_BYTES);
+      const html = await readBoundedText(res, TIKTOK_HTML_MAX_BYTES);
       const parsed = parseTikTokHtmlMeta(html);
       metaTitle = cleanTranscriptText(parsed.title);
       metaDescription = cleanTranscriptText(parsed.description);
@@ -527,24 +510,19 @@ async function fetchYouTubeWatchPageFallback(
 
   const watchUrl = toYouTubeWatchUrl(rawUrl);
   try {
-    const res = await fetch(watchUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15_000),
+    const { response: res } = await safeFetch(watchUrl, {
+      timeoutMs: 15_000,
     });
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       console.error(
         `[yt-dlp:html-fallback] YouTube watch page returned HTTP ${res.status} for ${watchUrl}`,
       );
       return null;
     }
 
-    const html = (await res.text()).slice(0, 2_500_000);
+    const html = await readBoundedText(res, 2_500_000);
     return parseYouTubeWatchPageHtml(html);
   } catch (err) {
     console.error(`[yt-dlp:html-fallback] failed for ${watchUrl}:`, err);

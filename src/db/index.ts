@@ -6,16 +6,28 @@ const globalForDb = globalThis as unknown as {
   cleanplatePool?: mysql.Pool;
 };
 
+function parseDbPort(): number {
+  const raw = process.env.DB_PORT?.trim();
+  if (!raw) return 3306;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535) {
+    return 3306;
+  }
+  return parsed;
+}
+
 function createPool(): mysql.Pool {
   return mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
-    port: Number(process.env.DB_PORT || 3306),
+    port: parseDbPort(),
     user: process.env.DB_USER || 'cleanplate',
     password: process.env.DB_PASSWORD || 'cleanplate',
     database: process.env.DB_NAME || 'cleanplate',
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0,
+    connectTimeout: 10_000,
+    enableKeepAlive: true,
     charset: 'utf8mb4',
   });
 }
@@ -52,7 +64,11 @@ export async function pingDatabase(): Promise<boolean> {
     const pool = getPool();
     await pool.query('SELECT 1');
     return true;
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[db] pingDatabase failed:',
+      err instanceof Error ? err.message : String(err),
+    );
     return false;
   }
 }

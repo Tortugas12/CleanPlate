@@ -8,8 +8,8 @@ No cloud subscriptions, no life-story recipe blog fluff, and built for both phon
 
 ## Key Features
 
-- **Discover Recipes Tab:** Instant zero-config recommendations powered by **TheMealDB** (complete with recipe photos and one-tap **Import & Preview**), plus a multi-tier search pipeline (`SEARXNG_URL` → optional `BRAVE_SEARCH_API_KEY` → DuckDuckGo HTML/Lite → automatic TheMealDB catalog fallback) with listicle/roundup filtering, JSON-LD recipe metadata enrichment, and an SSRF-safe thumbnail proxy (`/api/discover/image`). Also includes **Use My Pantry** matching and `Already Saved` badges.
-- **Hybrid Local Recipe Import:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, TheMealDB card, or raw text. CleanPlate supports instant structured extraction for TheMealDB URLs, deterministic `JSON-LD` parsing for recipe blogs, bundled `yt-dlp` (with TikTok short-link & oEmbed/meta fallback) for video descriptions & auto-captions, and your local **Ollama** model (`qwen2.5:1.5b` default) with constrained JSON Schema outputs to strip fluff into structured ingredients & steps.
+- **Discover Recipes Tab:** Instant, ad-free recommendations powered directly by **TheMealDB** (complete with recipe photos and one-tap **Import & Preview**), plus a multi-tier search pipeline (`SEARXNG_URL` → optional `BRAVE_SEARCH_API_KEY` → DuckDuckGo HTML/Lite → automatic TheMealDB catalog fallback) with ad/retail/listicle filtering, fast single-wave JSON-LD recipe metadata enrichment, and an SSRF-safe thumbnail proxy (`/api/discover/image`). Also includes **Use My Pantry** matching and `Already Saved` badges.
+- **Hybrid Local Recipe Import with Live Progress:** Paste any recipe blog link, YouTube/TikTok/Instagram video link, TheMealDB card, or raw text. CleanPlate supports instant structured extraction for TheMealDB URLs, deterministic `JSON-LD` parsing for recipe blogs, bundled `yt-dlp` (with TikTok short-link & oEmbed/meta fallback) for video descriptions & auto-captions, and your local **Ollama** model (`qwen2.5:3b` default) streaming NDJSON over SSE with a real-time progress bar and one-click Cancel.
 - **Convert to Gluten-Free Preview Converter:** Instantly swap common gluten-containing ingredients (flours, pastas, soy sauce, breadcrumbs, oats, beer, and grains) to 1:1 gluten-free alternatives with inline swap summaries, one-click **Undo**, `gluten-free` auto-tagging, and optional local Ollama **AI Refine Steps** adjustment.
 - **Shared Household Sync:** Local email/password accounts (`scrypt` + signed HTTP-only cookies) with 6-character household invite codes and live multi-device SSE sync (`/api/events`).
 - **At-Home Pantry Cross-Referencing:** Track ingredients you have at home; every recipe card and detail page automatically shows green Pantry badges and `"Can Make Now"` coverage.
@@ -62,16 +62,16 @@ Local AI container on `cleanplate-net` for video/text extraction and Gluten-Free
   - **Environment Variables:**
     - `OLLAMA_VULKAN=true` — enables Vulkan iGPU acceleration
     - `OLLAMA_FLASH_ATTENTION=false` — **keep `false`** on Intel iGPUs with Vulkan to avoid stability and garbled-output bugs
-    - `OLLAMA_KEEP_ALIVE=-1` — keeps the ~1 GB model permanently warm in spare RAM, eliminating cold-load delays
+    - `OLLAMA_KEEP_ALIVE=-1m` — keeps the model permanently warm in spare RAM, eliminating cold-load delays
     - `OLLAMA_NUM_PARALLEL=1` — prevents concurrent prompt contention on low-power iGPUs
 - **Pull the recommended default model:**
   ```bash
-  docker exec -it cleanplate-ollama ollama pull qwen2.5:1.5b
+  docker exec -it cleanplate-ollama ollama pull qwen2.5:3b
   ```
-  *(Optional alternatives: `qwen2.5:3b` for slightly larger extraction capacity, or `qwen3:1.7b` which also respects `think: false`.)*
+  *(Optional lighter alternative for low-RAM hosts: `qwen2.5:1.5b`.)*
 - **Verify Ollama iGPU & model readiness:**
   ```bash
-  docker exec cleanplate-ollama ollama run qwen2.5:1.5b --verbose "Reply with OK."
+  docker exec cleanplate-ollama ollama run qwen2.5:3b --verbose "Reply with OK."
   docker exec cleanplate-ollama ollama ps
   ```
 
@@ -90,14 +90,15 @@ Deploy via `unraid/cleanplate.xml` (or add `https://raw.githubusercontent.com/To
   - `DB_PASSWORD=<same password as MariaDB>`
   - `DB_NAME=cleanplate`
   - `OLLAMA_BASE_URL=http://cleanplate-ollama:11434`
-  - `OLLAMA_MODEL=qwen2.5:1.5b`
+  - `OLLAMA_MODEL=qwen2.5:3b`
   - `SESSION_SECRET=<generate with: openssl rand -hex 32>`
-- **Ollama Performance & Guardrail Variables (Optional — Defaults Tuned for Local iGPU):**
-  - `OLLAMA_KEEP_ALIVE=-1` *(keeps model resident in memory)*
-  - `OLLAMA_MAX_INPUT_CHARS=3500` *(clamped `1000..12000`; caps prompt prefill length)*
-  - `OLLAMA_NUM_PREDICT=1024` *(clamped `256..4096`; prevents runaway JSON loops)*
-  - `OLLAMA_TIMEOUT_MS=180000` *(clamped `15000..600000`; 3-minute extraction timeout)*
-  - `OLLAMA_NUM_CTX=` *(optional exact override; auto-sized between `2048`/`3072`/`4096` by default)*
+- **Ollama Streaming & Guardrail Variables (Optional — Accuracy-First Defaults):**
+  - `OLLAMA_KEEP_ALIVE=-1m` *(keeps model resident in memory; integer `-1` is also supported)*
+  - `OLLAMA_MAX_INPUT_CHARS=6000` *(clamped `1500..15000`; preserves full captions & transcripts)*
+  - `OLLAMA_NUM_PREDICT=2048` *(clamped `512..4096`; prevents truncated ingredient/step JSON)*
+  - `OLLAMA_STALL_TIMEOUT_MS=60000` *(clamped `15000..180000`; max inactivity between streamed tokens)*
+  - `OLLAMA_TIMEOUT_MS=300000` *(clamped `15000..600000`; 5-minute overall safety ceiling)*
+  - `OLLAMA_NUM_CTX=` *(optional exact override; auto-sized between `2048`/`3072`/`4096`/`6144` by default)*
 - **Permissions & Cookies:**
   - `COOKIE_SECURE=false` *(keep `false` for `http://<unraid-ip>:3000` LAN access; set `true` only if served exclusively over HTTPS)*
   - `PUID=99`, `PGID=100`
@@ -168,15 +169,14 @@ This proxies `https://<unraid-host>.<your-tailnet>.ts.net` directly to CleanPlat
 
 ---
 
-## Upgrading Existing Installs (`qwen2.5:3b` / `qwen3.5:4b` → `qwen2.5:1.5b`)
+## Upgrading Existing Installs & Unraid Template Notes
 
-If you deployed earlier with `qwen2.5:3b` or `qwen3.5:4b`, pull the faster `qwen2.5:1.5b` default model and update your CleanPlate environment variables:
-
-```bash
-docker exec cleanplate-ollama ollama pull qwen2.5:1.5b
-```
-
-Then update `OLLAMA_MODEL=qwen2.5:1.5b` (and optionally `OLLAMA_KEEP_ALIVE=-1`) in your Unraid template or `.env` and click **Apply**.
+- **Switching to `qwen2.5:3b` (default in `rev_02`):**
+  ```bash
+  docker exec cleanplate-ollama ollama pull qwen2.5:3b
+  ```
+  Update `OLLAMA_MODEL=qwen2.5:3b`, `OLLAMA_KEEP_ALIVE=-1m`, `OLLAMA_MAX_INPUT_CHARS=6000`, `OLLAMA_NUM_PREDICT=2048`, `OLLAMA_STALL_TIMEOUT_MS=60000`, and `OLLAMA_TIMEOUT_MS=300000` in your container settings and click **Apply**.
+- **Unraid Troubleshooting — Preserving Your Settings Across Edits/Updates:** Always keep your saved user template `my-CleanPlate.xml` in `/boot/config/plugins/dockerMan/templates-user/` and edit your container via **Docker tab → CleanPlate icon → Edit** (rather than re-adding a fresh template from scratch). That ensures Unraid preserves your database passwords, `SESSION_SECRET`, Tailscale configuration (`/data/.tailscale_state`), and custom environment variables.
 
 ---
 
@@ -190,12 +190,13 @@ Then update `OLLAMA_MODEL=qwen2.5:1.5b` (and optionally `OLLAMA_KEEP_ALIVE=-1`) 
 | `DB_PASSWORD` | — | Yes | MariaDB database password |
 | `DB_NAME` | `cleanplate` | Yes | MariaDB database name |
 | `OLLAMA_BASE_URL` | `http://cleanplate-ollama:11434` | Yes | Base URL for your local Ollama API server |
-| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Yes | Ollama model used for recipe extraction & AI GF step refinement |
-| `OLLAMA_KEEP_ALIVE` | `-1` | No | Keep model resident in Ollama RAM (`-1` = always warm) |
-| `OLLAMA_MAX_INPUT_CHARS` | `3500` | No | Max cleaned chars sent to Ollama (`1000..12000`) |
-| `OLLAMA_NUM_PREDICT` | `1024` | No | Max JSON output tokens per Ollama call (`256..4096`) |
-| `OLLAMA_TIMEOUT_MS` | `180000` | No | Ollama HTTP request timeout in ms (`15000..600000`) |
-| `OLLAMA_NUM_CTX` | *(auto)* | No | Optional context window override; auto-sized (`2048`/`3072`/`4096`) when unset |
+| `OLLAMA_MODEL` | `qwen2.5:3b` | Yes | Ollama model used for recipe extraction & AI GF step refinement |
+| `OLLAMA_KEEP_ALIVE` | `-1m` (code default `-1`) | No | Keep model resident in Ollama RAM (`-1` or `-1m` = always warm) |
+| `OLLAMA_MAX_INPUT_CHARS` | `6000` | No | Max cleaned chars sent to Ollama (`1500..15000`) |
+| `OLLAMA_NUM_PREDICT` | `2048` | No | Max JSON output tokens per Ollama call (`512..4096`) |
+| `OLLAMA_STALL_TIMEOUT_MS` | `60000` | No | Max inactivity between streamed Ollama tokens in ms (`15000..180000`) |
+| `OLLAMA_TIMEOUT_MS` | `300000` | No | Overall Ollama safety timeout ceiling in ms (`15000..600000`) |
+| `OLLAMA_NUM_CTX` | *(auto)* | No | Optional context window override; auto-sized (`2048`/`3072`/`4096`/`6144`) when unset |
 | `SEARXNG_URL` | *(blank)* | No | Self-hosted SearXNG URL (e.g. `http://cleanplate-searxng:8080`); requires `json` format enabled |
 | `BRAVE_SEARCH_API_KEY` | *(blank)* | No | Optional Brave Search API key (`X-Subscription-Token`) for web recipe search |
 | `SESSION_SECRET` | — | Yes | 32+ character random hex secret for signing session cookies (`openssl rand -hex 32`) |

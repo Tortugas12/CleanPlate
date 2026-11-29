@@ -104,13 +104,38 @@ const UNIT_ALIASES: Record<string, string> = {
 
 export function guessAisle(ingredientName: string): AisleCategory {
   const lower = ingredientName.toLowerCase();
+
+  // Frozen items before Dairy so "ice cream" does not match "cream"
+  if (/\b(frozen|ice cream|sorbet|gelato)\b/.test(lower)) {
+    return 'Frozen';
+  }
+
+  // Spices before Produce/Meat so "ground cumin", "ground cinnamon", "ground black pepper", and "garlic powder" map to Spices
   if (
-    /\b(apple|avocado|banana|basil|bell pepper|berry|broccoli|cabbage|carrot|celery|cilantro|corn|cucumber|garlic|ginger|herb|jalapeno|kale|lemon|lettuce|lime|mint|mushroom|onion|orange|parsley|peach|pear|pepper|potato|rosemary|scallion|shallot|spinach|strawberry|thyme|tomato|zucchini)\b/.test(
+    /\b(allspice|bay leaf|black pepper|white pepper|cardamom|cayenne|chili powder|cinnamon|cloves?|coriander|cumin|curry powder|garam masala|garlic powder|ground ginger|italian seasoning|nutmeg|onion powder|oregano|paprika|red pepper flakes|salt|turmeric|vanilla)\b/.test(
       lower,
     )
   ) {
-    return 'Produce';
+    return 'Spices';
   }
+
+  // Compound pantry items before Produce/Dairy so "apple cider vinegar" and "peanut/almond butter" map to Pantry & Dry Goods
+  if (
+    /\b(apple cider vinegar|peanut butter|almond butter|cashew butter|nut butter|sunflower butter|cocoa butter|tomato paste|tomato sauce|marinara|coconut milk|almond milk|oat milk|soy milk|olive oil|avocado oil|sesame oil|vegetable oil|canola oil|cornstarch|cornmeal|lemon juice|lime juice|orange juice|chicken broth|beef broth|vegetable broth|chicken stock|beef stock|vegetable stock)\b/.test(
+      lower,
+    )
+  ) {
+    return 'Pantry & Dry Goods';
+  }
+
+  if (
+    /\b(bacon|beef|chicken|cod|duck|ground (?:beef|turkey|chicken|pork|lamb|veal|meat|sausage)|ham|lamb|pork|prosciutto|salmon|sausage|shrimp|steak|tilapia|tuna|turkey|veal)\b/.test(
+      lower,
+    )
+  ) {
+    return 'Meat & Seafood';
+  }
+
   if (
     /\b(butter|buttermilk|cheddar|cheese|cream|egg|eggs|feta|ghee|half-and-half|milk|mozzarella|parmesan|ricotta|sour cream|yogurt)\b/.test(
       lower,
@@ -118,52 +143,62 @@ export function guessAisle(ingredientName: string): AisleCategory {
   ) {
     return 'Dairy & Eggs';
   }
+
   if (
-    /\b(bacon|beef|chicken|cod|duck|ground|ham|lamb|pork|prosciutto|salmon|sausage|shrimp|steak|tilapia|tuna|turkey|veal)\b/.test(
+    /\b(apple|avocado|banana|basil|bell pepper|berry|broccoli|cabbage|carrot|celery|cilantro|corn|cucumber|garlic|ginger|herb|jalapeno|kale|lemon|lettuce|lime|mint|mushroom|onion|orange|parsley|peach|pear|pepper|potato|rosemary|scallion|shallot|spinach|strawberry|thyme|tomato|zucchini)\b/.test(
       lower,
     )
   ) {
-    return 'Meat & Seafood';
+    return 'Produce';
   }
-  if (/\b(bagel|baguette|bread|brioche|bun|ciabatta|croissant|naan|pita|roll|sourdough|tortilla)\b/.test(lower)) {
+
+  if (
+    /\b(bagel|baguette|bread|brioche|bun|ciabatta|croissant|naan|pita|roll|sourdough|tortilla)\b/.test(
+      lower,
+    )
+  ) {
     return 'Bakery';
   }
+
   if (
-    /\b(allspice|bay leaf|black pepper|cardamom|cayenne|chili powder|cinnamon|clove|coriander|cumin|curry|garam masala|garlic powder|italian seasoning|nutmeg|onion powder|oregano|paprika|red pepper flakes|salt|turmeric|vanilla)\b/.test(
-      lower,
-    )
-  ) {
-    return 'Spices';
-  }
-  if (/\b(frozen|ice cream|peas)\b/.test(lower)) {
-    return 'Frozen';
-  }
-  if (
-    /\b(baking powder|baking soda|beans|broth|canned|chickpea|chocolate|cocoa|coconut milk|cornstarch|flour|honey|lentil|maple syrup|mustard|noodle|oats|oil|olive oil|pasta|peanut butter|quinoa|rice|sauce|soy sauce|stock|sugar|tomato paste|vinegar|yeast)\b/.test(
+    /\b(baking powder|baking soda|beans|broth|canned|chickpea|chocolate|cocoa|flour|honey|lentil|maple syrup|mustard|noodle|oats|oil|pasta|quinoa|rice|sauce|soy sauce|stock|sugar|vinegar|yeast)\b/.test(
       lower,
     )
   ) {
     return 'Pantry & Dry Goods';
   }
+
+  if (/\b(peas)\b/.test(lower)) {
+    return 'Frozen';
+  }
+
   return 'Other';
 }
 
 export function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&amp;/gi, '&')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&#(\d+);/g, (_, num: string) => String.fromCharCode(Number(num)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
-      String.fromCharCode(parseInt(hex, 16)),
-    );
+    .replace(/&#(\d+);/g, (match, num: string) => {
+      const code = Number.parseInt(num, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    })
+    .replace(/&amp;/gi, '&');
 }
 
 /**
- * Parses ISO-8601 duration strings such as PT15M, PT1H30M, P0DT1H15M, PT45S.
+ * Parses ISO-8601 duration strings such as PT15M, PT1H30M, PT1.5H, P0DT1H15M, PT45S.
  */
 export function parseIsoDurationMinutes(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
@@ -174,14 +209,14 @@ export function parseIsoDurationMinutes(value: unknown): number | null {
   if (!trimmed) return null;
 
   const isoMatch = trimmed.match(
-    /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/,
+    /^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/,
   );
   if (isoMatch) {
     const days = Number(isoMatch[1] || 0);
     const hours = Number(isoMatch[2] || 0);
     const mins = Number(isoMatch[3] || 0);
     const secs = Number(isoMatch[4] || 0);
-    const total = days * 1440 + hours * 60 + mins + Math.round(secs / 60);
+    const total = Math.round(days * 1440 + hours * 60 + mins + secs / 60);
     return total > 0 ? total : null;
   }
 
@@ -255,14 +290,14 @@ export function parseIngredientLine(rawLine: string, index = 0): Ingredient {
     rest = rest.slice(leadingParen[0].length).trim();
   }
 
-  // Match unit
+  // Match unit (using whitespace/end boundary so dotted units like "tsp." and "fl. oz." match)
   let unit: string | null = null;
-  const twoWordUnit = rest.match(/^(fl\.?\s*oz\.?)\b\s*/i);
+  const twoWordUnit = rest.match(/^(fl\.?\s*oz\.?)(?=\s|$)\s*/i);
   if (twoWordUnit) {
     unit = 'fl oz';
     rest = rest.slice(twoWordUnit[0].length).trim();
   } else {
-    const firstWordMatch = rest.match(/^([a-zA-Z]+\.?)\b\s*/);
+    const firstWordMatch = rest.match(/^([a-zA-Z]+\.?)(?=\s|$)\s*/);
     if (firstWordMatch && firstWordMatch[1]) {
       const candidate = firstWordMatch[1].toLowerCase();
       const mapped = UNIT_ALIASES[candidate];

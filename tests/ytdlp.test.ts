@@ -7,6 +7,7 @@ vi.mock('node:dns/promises', () => ({
 }));
 
 import {
+  buildVideoExtractionText,
   cleanTranscriptText,
   cleanVttSubtitles,
   fetchTikTokFallback,
@@ -184,5 +185,38 @@ describe('parseTikTokHtmlMeta & fetchTikTokFallback', () => {
       mockFetch,
     );
     expect(result).toBeNull();
+  });
+});
+
+describe('buildVideoExtractionText', () => {
+  it('preserves full title and description first before appending transcript up to maxChars', () => {
+    const title = 'Crispy Garlic Chicken';
+    const description =
+      'Ingredients: 2 lbs chicken thighs, 4 cloves garlic, 2 tbsp olive oil, 1 tsp salt.';
+    const transcript = 'Start by heating the skillet over medium-high heat. '.repeat(20);
+
+    const combined = buildVideoExtractionText(
+      { title, description, transcript },
+      220,
+    );
+
+    expect(combined.length).toBeLessThanOrEqual(220);
+    expect(combined).toContain(`Title: ${title}`);
+    expect(combined).toContain(`Description:\n${description}`);
+    expect(combined).toContain('Transcript:\nStart by heating the skillet');
+  });
+
+  it('omits transcript when title and description already consume the budget', () => {
+    const combined = buildVideoExtractionText(
+      {
+        title: 'Long Recipe',
+        description: 'A'.repeat(180),
+        transcript: 'Spoken transcript that will not fit in the remaining budget.',
+      },
+      200,
+    );
+
+    expect(combined.length).toBeLessThanOrEqual(200);
+    expect(combined).not.toContain('Transcript:');
   });
 });

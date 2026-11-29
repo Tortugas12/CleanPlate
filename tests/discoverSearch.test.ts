@@ -399,47 +399,22 @@ describe('discover search helpers', () => {
     }
   });
 
-  it('uses SearXNG for recommendations when configured and falls back per-shelf to TheMealDB without hitting DDG', async () => {
+  it('serves Discover Home recommendations directly from TheMealDB even when SEARXNG_URL is configured', async () => {
     process.env.SEARXNG_URL = 'http://searxng.local:8080';
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    let searxCalls = 0;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
+      expect(url).not.toContain('searxng.local');
       expect(url).not.toContain('duckduckgo.com');
-      if (url.startsWith('http://searxng.local:8080')) {
-        searxCalls++;
-        if (searxCalls === 1) {
-          return new Response(
-            JSON.stringify({
-              results: [
-                {
-                  title: 'SearXNG Weeknight Pasta',
-                  url: 'https://www.seriouseats.com/pasta/',
-                  content: 'Quick dinner.',
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response('SearXNG down', { status: 500 });
-      }
-      if (url.includes('seriouseats.com')) {
-        return new Response(
-          '<html><head><meta property="og:image" content="https://www.seriouseats.com/pasta.jpg" /></head></html>',
-          { status: 200, headers: { 'Content-Type': 'text/html' } },
-        );
-      }
-      // TheMealDB fallback for failed shelf
+      expect(url).toContain('themealdb.com');
+      const cat = new URL(url).searchParams.get('c') ?? 'Meal';
       return new Response(
         JSON.stringify({
           meals: [
             {
-              idMeal: '52800',
-              strMeal: 'Fallback MealDB Dish',
-              strMealThumb:
-                'https://www.themealdb.com/images/media/meals/52800.jpg',
+              idMeal: `${cat.length}20`,
+              strMeal: `${cat} Special`,
+              strMealThumb: `https://www.themealdb.com/images/media/meals/${cat}.jpg`,
             },
           ],
         }),
@@ -453,13 +428,10 @@ describe('discover search helpers', () => {
     });
     expect(rec.ok).toBe(true);
     if (rec.ok) {
-      expect(rec.fallbackUsed).toBe(true);
+      expect(rec.provider).toBe('themealdb');
+      expect(rec.fallbackUsed).toBeUndefined();
       expect(rec.sections).toHaveLength(4);
-      expect(rec.sections[0]?.items[0]?.title).toBe('SearXNG Weeknight Pasta');
-      expect(rec.sections[0]?.items[0]?.imageUrl).toBe(
-        'https://www.seriouseats.com/pasta.jpg',
-      );
-      expect(rec.sections[1]?.items[0]?.domain).toBe('themealdb.com');
+      expect(rec.sections[0]?.items[0]?.domain).toBe('themealdb.com');
     }
   });
 
@@ -836,5 +808,108 @@ describe('discover search helpers', () => {
       enriched.some((i) => i.domain === 'unverified-with-img.example'),
     ).toBe(true);
     expect(enriched[0]?.imageUrl).toBe('https://cdn.example.com/deep-pasta.jpg');
+  });
+
+  it('blocks ad, dictionary, encyclopedia, software, and retail/delivery domains and ad redirect URLs', () => {
+    const blockedHosts = [
+      'www.merriam-webster.com',
+      'dictionary.com',
+      'www.thesaurus.com',
+      'en.wikipedia.org',
+      'www.britannica.com',
+      'quickbooks.intuit.com',
+      'www.intuit.com',
+      'www.walmart.com',
+      'www.target.com',
+      'www.ebay.com',
+      'www.etsy.com',
+      'www.doordash.com',
+      'www.ubereats.com',
+      'www.grubhub.com',
+      'www.instacart.com',
+      'www.googleadservices.com',
+      'ad.doubleclick.net',
+    ];
+    for (const host of blockedHosts) {
+      expect(isBlockedRecipeDomain(host)).toBe(true);
+    }
+
+    const mapped = mapSearxngResults({
+      results: [
+        {
+          title: 'Sponsored Ad',
+          url: 'https://www.google.com/aclick?sa=l&ai=123',
+          content: 'Ad click',
+        },
+        {
+          title: 'Redirect Ad',
+          url: 'https://tracker.example/click?adurl=https://shop.example',
+          content: 'Ad redirect',
+        },
+        {
+          title: 'QuickBooks Accounting',
+          url: 'https://quickbooks.intuit.com/pricing/',
+          content: 'Software',
+        },
+        {
+          title: 'Garlic Herb Chicken',
+          url: 'https://www.recipetineats.com/garlic-herb-chicken/',
+          content: 'Real recipe',
+        },
+      ],
+    });
+    expect(mapped).toHaveLength(1);
+    expect(mapped[0]?.domain).toBe('recipetineats.com');
+  });
+
+  it('stops reading upstream HTML early once og:image and Recipe JSON-LD are found', async () => {
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const encoder = new TextEncoder();
+    const chunks = [
+      '<html><head><meta property="og:image" content="https://cdn.example.com/fast.jpg" />',
+      '<script type="application/ld+json">{"@type":"Recipe","name":"Fast Tacos"}</script></head>',
+      '<body>' + 'x'.repeat(200_000) + '</body></html>',
+    ];
+
+    const mockFetch = vi.fn<typeof fetch>(async () => {
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (chunksPulled < chunks.length) {
+              controller.enqueue(encoder.encode(chunks[chunksPulled]));
+              chunksPulled += 1;
+            } else {
+              controller.close();
+            }
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    });
+
+    const enriched = await enrichSearchResults(
+      [
+        {
+          title: 'Fast Tacos',
+          url: 'https://fast-blog.example/tacos',
+          normalizedUrl: 'https://fast-blog.example/tacos',
+          domain: 'fast-blog.example',
+          snippet: 'Quick tacos',
+        },
+      ],
+      mockFetch,
+    );
+
+    expect(enriched[0]?.imageUrl).toBe('https://cdn.example.com/fast.jpg');
+    expect(chunksPulled).toBe(2);
+    expect(streamCancelled).toBe(true);
   });
 });

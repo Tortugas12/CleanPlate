@@ -1,5 +1,10 @@
 import { decodeHtmlEntities as decodeJsonLdEntities } from '@/domain/jsonld';
-import { assertSafePublicUrl } from '@/server/extract/ssrf';
+import {
+  BROWSER_USER_AGENT,
+  DEFAULT_ACCEPT_LANGUAGE,
+  readBoundedText,
+  safeFetch,
+} from '@/server/http/safeFetch';
 import {
   getTheMealDbRecommendations,
   resetTheMealDbCacheForTests,
@@ -146,11 +151,27 @@ const BLOCKED_DOMAIN_PATTERNS: RegExp[] = [
   /(^|\.)amazon\.[a-z.]+$/i,
   /(^|\.)walmart\.[a-z.]+$/i,
   /(^|\.)target\.[a-z.]+$/i,
-  /(^|\.)wikipedia\.org$/i,
+  /(^|\.)ebay\.[a-z.]+$/i,
+  /(^|\.)etsy\.com$/i,
+  /(^|\.)doordash\.com$/i,
+  /(^|\.)ubereats\.com$/i,
+  /(^|\.)grubhub\.com$/i,
+  /(^|\.)instacart\.com$/i,
+  /(^|\.)merriam-webster\.com$/i,
+  /(^|\.)dictionary\.com$/i,
+  /(^|\.)thesaurus\.com$/i,
+  /(^|\.)wikipedia\.[a-z.]+$/i,
+  /(^|\.)britannica\.com$/i,
+  /(^|\.)quickbooks\.[a-z.]+$/i,
+  /(^|\.)intuit\.com$/i,
   /(^|\.)yelp\.com$/i,
   /(^|\.)tripadvisor\.com$/i,
+  /(^|\.)googleadservices\.com$/i,
+  /(^|\.)doubleclick\.net$/i,
   /(^|\.)duckduckgo\.com$/i,
 ];
+
+const BLOCKED_AD_URL_REGEX = /(?:\/aclick(?:[/?#]|$)|[?&]adurl=)/i;
 
 const LISTICLE_TITLE_PATTERNS: RegExp[] = [
   /^\s*(?:the\s+|top\s+|best\s+)?\d+\+?\s+(?:easy|best|quick|healthy|simple|delicious|cheap|favorite|amazing|ultimate|weeknight|comfort|family|dinner|lunch|breakfast|meal|meals|recipe|recipes|dish|dishes|food|foods|snack|snacks|dessert|desserts|ways|ideas|things)\b/i,
@@ -181,9 +202,10 @@ const DDG_MIN_INTERVAL_MS = 1500;
 const SEARXNG_TIMEOUT_MS = 8000;
 const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
-const ENRICH_CONCURRENCY = 5;
-const ENRICH_MAX_ITEMS = 10;
-const ENRICH_TIMEOUT_MS = 4000;
+const ENRICH_CONCURRENCY = 8;
+const ENRICH_MAX_ITEMS = 8;
+const ENRICH_TIMEOUT_MS = 2500;
+const ENRICH_OVERALL_TIMEOUT_MS = 3000;
 const ENRICH_MAX_BYTES = 256 * 1024;
 
 interface CacheEntry {
@@ -435,6 +457,7 @@ export function filterAndDedupeResults(
     }
 
     if (isBlockedRecipeDomain(domain)) continue;
+    if (BLOCKED_AD_URL_REGEX.test(item.url)) continue;
 
     const title = decodeHtmlEntities(item.title).replace(/\s+/g, ' ').trim();
     if (!title) continue;
@@ -687,37 +710,40 @@ export function extractRecipeMetadataFromHtml(
   };
 }
 
-async function readBoundedHtml(
-  res: Response,
-  maxBytes: number,
-): Promise<string> {
-  if (!res.body) {
-    const full = await res.text();
-    return full.slice(0, maxBytes);
-  }
+function shouldStopEnrichRead(html: string): boolean {
+  const hasMetaImage =
+    /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/i.test(
+      html,
+    ) ||
+    /<meta[^>]+content=["'][^"']+["'][^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/i.test(
+      html,
+    );
+  if (!hasMetaImage) return false;
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let output = '';
-  let received = 0;
-
-  try {
-    while (received < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      const remaining = maxBytes - received;
-      const chunk =
-        value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      output += decoder.decode(chunk, { stream: true });
-      received += chunk.byteLength;
-      if (received >= maxBytes) break;
+  const ldJsonBlockRegex =
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = ldJsonBlockRegex.exec(html)) !== null) {
+    if (match[1] && /"Recipe"/i.test(match[1])) {
+      return true;
     }
-  } finally {
-    await reader.cancel().catch(() => undefined);
   }
 
-  output += decoder.decode();
-  return output;
+  if (/<\/head>/i.test(html)) {
+    const openCount = (
+      html.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>/gi) ?? []
+    ).length;
+    const closedCount = (
+      html.match(
+        /<script[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi,
+      ) ?? []
+    ).length;
+    if (openCount === closedCount) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export async function enrichSearchResults(
@@ -739,12 +765,17 @@ export async function enrichSearchResults(
     originalIndex: idx,
   }));
 
+  const overallController = new AbortController();
+  const overallTimer = setTimeout(() => {
+    overallController.abort();
+  }, ENRICH_OVERALL_TIMEOUT_MS);
+
   let cursor = 0;
   let attemptedCount = 0;
   let failedCount = 0;
 
   async function worker(): Promise<void> {
-    while (cursor < targetCount) {
+    while (cursor < targetCount && !overallController.signal.aborted) {
       const idx = cursor++;
       const entry = enrichedMeta[idx];
       if (!entry) continue;
@@ -756,17 +787,14 @@ export async function enrichSearchResults(
 
       attemptedCount++;
       try {
-        const safeUrl = await assertSafePublicUrl(entry.item.url);
-        const res = await fetchFn(safeUrl.toString(), {
+        const { response: res, finalUrl } = await safeFetch(entry.item.url, {
           method: 'GET',
           headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             Accept: 'text/html,application/xhtml+xml',
-            'Accept-Language': 'en-US,en;q=0.9',
           },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS),
+          timeoutMs: ENRICH_TIMEOUT_MS,
+          signal: overallController.signal,
+          fetchFn,
         });
 
         if (!res.ok) {
@@ -786,8 +814,12 @@ export async function enrichSearchResults(
           continue;
         }
 
-        const html = await readBoundedHtml(res, ENRICH_MAX_BYTES);
-        const meta = extractRecipeMetadataFromHtml(html, res.url || entry.item.url);
+        const html = await readBoundedText(
+          res,
+          ENRICH_MAX_BYTES,
+          shouldStopEnrichRead,
+        );
+        const meta = extractRecipeMetadataFromHtml(html, finalUrl.toString());
 
         if (
           !meta.hasRecipeSchema &&
@@ -813,8 +845,12 @@ export async function enrichSearchResults(
     }
   }
 
-  const workerCount = Math.min(ENRICH_CONCURRENCY, targetCount);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  try {
+    const workerCount = Math.min(ENRICH_CONCURRENCY, targetCount);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    clearTimeout(overallTimer);
+  }
 
   if (attemptedCount > 0 && failedCount === attemptedCount) {
     console.warn(
@@ -952,10 +988,9 @@ async function queryBraveSearch(
 
 const DDG_HEADERS = {
   'Content-Type': 'application/x-www-form-urlencoded',
-  'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'User-Agent': BROWSER_USER_AGENT,
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
+  'Accept-Language': DEFAULT_ACCEPT_LANGUAGE,
 };
 
 async function queryDuckDuckGo(
@@ -1167,161 +1202,37 @@ export async function getDiscoverRecommendations(options?: {
   fetchFn?: typeof fetch;
 }): Promise<DiscoverRecommendationsOutcome> {
   const perSectionLimit = options?.perSectionLimit ?? 5;
-  const shouldEnrich = options?.enrich ?? true;
   const fetchFn = options?.fetchFn ?? fetch;
-  const searxngUrl = process.env.SEARXNG_URL?.trim();
-  const braveApiKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
 
-  // Zero-config default: populate directly from TheMealDB without firing 4 cold DuckDuckGo requests
-  if (!searxngUrl && !braveApiKey) {
-    try {
-      const mealDbRec = await getTheMealDbRecommendations({
-        refresh: options?.refresh,
-        perSectionLimit,
-        fetchFn,
-      });
-      const nonEmpty = mealDbRec.sections.some((s) => s.items.length > 0);
-      if (!nonEmpty) {
-        return {
-          ok: false,
-          errorCode: 'upstream_error',
-          message: 'Could not load recipe recommendations right now.',
-        };
-      }
-      return {
-        ok: true,
-        provider: 'themealdb',
-        cached: mealDbRec.cached,
-        sections: mealDbRec.sections,
-      };
-    } catch (err) {
+  // Always serve Discover Home directly from TheMealDB for instant, ad-free recipes with guaranteed thumbnails
+  try {
+    const mealDbRec = await getTheMealDbRecommendations({
+      refresh: options?.refresh,
+      perSectionLimit,
+      fetchFn,
+    });
+    const nonEmpty = mealDbRec.sections.some((s) => s.items.length > 0);
+    if (!nonEmpty) {
       return {
         ok: false,
         errorCode: 'upstream_error',
-        message:
-          err instanceof Error
-            ? `Could not load recipe recommendations: ${err.message}`
-            : 'Could not load recipe recommendations right now.',
+        message: 'Could not load recipe recommendations right now.',
       };
     }
-  }
-
-  // Configured web provider path (SearXNG / Brave) with per-shelf TheMealDB fallback
-  const sections: DiscoverSection[] = [];
-  let provider: DiscoverProvider = searxngUrl ? 'searxng' : 'brave';
-  let allCached = true;
-  let fallbackUsed = false;
-
-  for (const shelf of RECOMMENDATION_SHELVES) {
-    const effectiveQuery = buildRecipeSearchQuery(shelf.query);
-    const cacheKey = `preset:${effectiveQuery.toLowerCase()}:${perSectionLimit}`;
-
-    if (!options?.refresh) {
-      const cached = getCachedEntry(cacheKey);
-      if (cached) {
-        provider = cached.provider;
-        sections.push({
-          id: shelf.id,
-          title: shelf.title,
-          query: shelf.query,
-          items: cached.items,
-        });
-        continue;
-      }
-    }
-
-    allCached = false;
-    let shelfItems: DiscoverResultItem[] | null = null;
-    let shelfProvider: DiscoverProvider | null = null;
-
-    if (searxngUrl) {
-      const items = await querySearxng(
-        searxngUrl,
-        effectiveQuery,
-        perSectionLimit,
-        fetchFn,
-      );
-      if (items !== null) {
-        shelfItems = items;
-        shelfProvider = 'searxng';
-      }
-    }
-
-    if (shelfItems === null && braveApiKey) {
-      const items = await queryBraveSearch(
-        braveApiKey,
-        effectiveQuery,
-        perSectionLimit,
-        fetchFn,
-      );
-      if (items !== null) {
-        shelfItems = items;
-        shelfProvider = 'brave';
-      }
-    }
-
-    if (shelfItems !== null && shelfProvider) {
-      const enriched = shouldEnrich
-        ? await enrichSearchResults(shelfItems, fetchFn)
-        : shelfItems;
-      provider = shelfProvider;
-      setCachedEntry(cacheKey, {
-        items: enriched,
-        provider: shelfProvider,
-        expiresAt: Date.now() + PRESET_TTL_MS,
-      });
-      sections.push({
-        id: shelf.id,
-        title: shelf.title,
-        query: shelf.query,
-        items: enriched,
-      });
-      continue;
-    }
-
-    // Fall back per shelf to TheMealDB rather than hitting DuckDuckGo 4 times
-    try {
-      const mealDbItems = await searchTheMealDb(
-        shelf.query,
-        perSectionLimit,
-        fetchFn,
-      );
-      fallbackUsed = true;
-      sections.push({
-        id: shelf.id,
-        title: shelf.title,
-        query: shelf.query,
-        items: mealDbItems,
-      });
-    } catch (err) {
-      console.warn(
-        `[discover] Shelf "${shelf.title}" fallback failed:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
-
-  if (sections.length === 0) {
+    return {
+      ok: true,
+      provider: 'themealdb',
+      cached: mealDbRec.cached,
+      sections: mealDbRec.sections,
+    };
+  } catch (err) {
     return {
       ok: false,
       errorCode: 'upstream_error',
-      message: 'Could not load recipe recommendations right now.',
+      message:
+        err instanceof Error
+          ? `Could not load recipe recommendations: ${err.message}`
+          : 'Could not load recipe recommendations right now.',
     };
   }
-
-  return {
-    ok: true,
-    provider: fallbackUsed && sections.every((s) => s.items.every((i) => i.domain === 'themealdb.com'))
-      ? 'themealdb'
-      : provider,
-    cached: allCached,
-    sections,
-    ...(fallbackUsed
-      ? {
-          fallbackUsed: true,
-          fallbackReason:
-            'Configured web search was unavailable; showing built-in recipe catalog results.',
-        }
-      : {}),
-  };
 }

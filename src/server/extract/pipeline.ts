@@ -5,18 +5,37 @@ import {
 } from '@/domain/jsonld';
 import type { SourceType } from '@/domain/types';
 import { lookupTheMealDbById } from '@/server/discover/themealdb';
+import { readBoundedText, safeFetch } from '@/server/http/safeFetch';
 import {
   extractRecipeWithOllama,
   getOllamaMaxInputChars,
   getOllamaModel,
+  type OllamaProgressInfo,
 } from './ollama';
 import { assertSafePublicUrl } from './ssrf';
-import { extractVideoTextWithYtDlp } from './ytdlp';
+import {
+  buildVideoExtractionText,
+  extractVideoTextWithYtDlp,
+} from './ytdlp';
 
 export { assertSafePublicUrl };
 
 const THEMEALDB_URL_REGEX =
   /^https?:\/\/(?:www\.)?themealdb\.com\/meal\/(\d+)(?:[/?#-].*)?$/i;
+
+export interface ExtractProgressEvent {
+  stage: 'fetch' | 'parse' | 'ai_load' | 'ai_generate' | 'validate';
+  percent: number;
+  message: string;
+  tokensGenerated?: number;
+  model?: string;
+  elapsedMs: number;
+}
+
+export interface ExtractionPipelineOptions {
+  onProgress?: (event: ExtractProgressEvent) => void;
+  signal?: AbortSignal;
+}
 
 export type ExtractionResult =
   | {
@@ -73,13 +92,57 @@ function logExtractionTiming(params: {
   );
 }
 
-export async function runExtractionPipeline(input: {
-  url?: string;
-  rawText?: string;
-  fetchFn?: typeof fetch;
-}): Promise<ExtractionResult> {
+function computeAiGeneratePercent(tokensGenerated: number): number {
+  return 40 + Math.min(52, Math.round(52 * (1 - Math.exp(-tokensGenerated / 450))));
+}
+
+export async function runExtractionPipeline(
+  input: {
+    url?: string;
+    rawText?: string;
+    fetchFn?: typeof fetch;
+  },
+  options?: ExtractionPipelineOptions,
+): Promise<ExtractionResult> {
   const totalStartedAt = Date.now();
   let modelName = getOllamaModel();
+
+  const emitProgress = (
+    event: Omit<ExtractProgressEvent, 'elapsedMs'>,
+  ): void => {
+    options?.onProgress?.({
+      ...event,
+      elapsedMs: Date.now() - totalStartedAt,
+    });
+  };
+
+  const handleOllamaProgress = (info: OllamaProgressInfo) => {
+    if (info.phase === 'loading') {
+      emitProgress({
+        stage: 'ai_load',
+        percent: 35,
+        message: `Loading local AI model (${info.model}) & reading recipe text…`,
+        model: info.model,
+      });
+    } else {
+      emitProgress({
+        stage: 'ai_generate',
+        percent: computeAiGeneratePercent(info.tokensGenerated),
+        message: `Generating recipe with ${info.model} (${info.tokensGenerated} tokens)…`,
+        tokensGenerated: info.tokensGenerated,
+        model: info.model,
+      });
+    }
+  };
+
+  const handleOllamaValidating = () => {
+    emitProgress({
+      stage: 'validate',
+      percent: 95,
+      message: 'Validating ingredients & steps…',
+      model: modelName,
+    });
+  };
 
   // 1. Raw text / pasted caption directly to Ollama
   if (input.rawText && input.rawText.trim().length > 0) {
@@ -91,7 +154,18 @@ export async function runExtractionPipeline(input: {
         ollamaMs = meta.ollamaMs;
         modelName = meta.model;
       },
+      {
+        onProgress: handleOllamaProgress,
+        onValidating: handleOllamaValidating,
+        signal: options?.signal,
+      },
     );
+    emitProgress({
+      stage: 'validate',
+      percent: 100,
+      message: 'Recipe ready to review',
+      model: modelName,
+    });
     logExtractionTiming({
       source: 'manual',
       fetchMs: 0,
@@ -115,6 +189,11 @@ export async function runExtractionPipeline(input: {
   const trimmedUrl = input.url.trim();
   const mealDbMatch = THEMEALDB_URL_REGEX.exec(trimmedUrl);
   if (mealDbMatch?.[1]) {
+    emitProgress({
+      stage: 'fetch',
+      percent: 10,
+      message: 'Fetching recipe from TheMealDB…',
+    });
     const fetchStartedAt = Date.now();
     const idMeal = mealDbMatch[1];
     const extracted = await lookupTheMealDbById(
@@ -138,6 +217,11 @@ export async function runExtractionPipeline(input: {
           'Could not find that recipe in TheMealDB. Paste the recipe text below instead.',
       };
     }
+    emitProgress({
+      stage: 'parse',
+      percent: 100,
+      message: 'Imported structured recipe from TheMealDB',
+    });
     return {
       status: 'ok',
       extractor: 'themealdb',
@@ -157,6 +241,11 @@ export async function runExtractionPipeline(input: {
     sourceType === 'tiktok' ||
     sourceType === 'instagram'
   ) {
+    emitProgress({
+      stage: 'fetch',
+      percent: 10,
+      message: 'Resolving video metadata & captions…',
+    });
     const fetchStartedAt = Date.now();
     let videoData;
     try {
@@ -183,22 +272,13 @@ export async function runExtractionPipeline(input: {
     }
     const fetchMs = Date.now() - fetchStartedAt;
 
-    const headerParts = [
-      videoData.title ? `Title: ${videoData.title}` : '',
-      videoData.description ? `Description:\n${videoData.description}` : '',
-    ].filter(Boolean);
+    emitProgress({
+      stage: 'parse',
+      percent: 25,
+      message: 'Preparing video caption & transcript…',
+    });
 
-    const priorityText = headerParts.join('\n\n').slice(0, maxInputChars);
-    const remainingBudget =
-      maxInputChars - priorityText.length - (priorityText ? 14 : 0);
-
-    let combined = priorityText;
-    if (videoData.transcript && remainingBudget > 40) {
-      const transcriptSection = `Transcript:\n${videoData.transcript.slice(0, remainingBudget)}`;
-      combined = combined
-        ? `${combined}\n\n${transcriptSection}`
-        : transcriptSection;
-    }
+    const combined = buildVideoExtractionText(videoData, maxInputChars);
 
     if (combined.trim().length < 30) {
       logExtractionTiming({
@@ -225,7 +305,18 @@ export async function runExtractionPipeline(input: {
         ollamaMs = meta.ollamaMs;
         modelName = meta.model;
       },
+      {
+        onProgress: handleOllamaProgress,
+        onValidating: handleOllamaValidating,
+        signal: options?.signal,
+      },
     );
+    emitProgress({
+      stage: 'validate',
+      percent: 100,
+      message: 'Recipe ready to review',
+      model: modelName,
+    });
     logExtractionTiming({
       source: sourceType,
       fetchMs,
@@ -243,20 +334,24 @@ export async function runExtractionPipeline(input: {
   }
 
   // 3. Standard Web URL -> Fetch HTML -> JSON-LD first -> Ollama fallback
+  emitProgress({
+    stage: 'fetch',
+    percent: 10,
+    message: 'Fetching recipe page…',
+  });
   const fetchStartedAt = Date.now();
-  const fetchFn = input.fetchFn ?? fetch;
-  const res = await fetchFn(safeUrl.toString(), {
+  const { response: res, finalUrl } = await safeFetch(safeUrl.toString(), {
     headers: {
-      'User-Agent':
-        'Mozilla/5.0 (compatible; CleanPlate/1.0; +https://github.com/Tortugas12/CleanPlate)',
       Accept: 'text/html,application/xhtml+xml',
     },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(15_000),
+    timeoutMs: 15_000,
+    signal: options?.signal,
+    fetchFn: input.fetchFn,
   });
   const fetchMs = Date.now() - fetchStartedAt;
 
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
     logExtractionTiming({
       source: 'web',
       fetchMs,
@@ -267,14 +362,24 @@ export async function runExtractionPipeline(input: {
     return {
       status: 'needs_manual_text',
       sourceType: 'web',
-      sourceUrl: safeUrl.toString(),
+      sourceUrl: finalUrl.toString(),
       message: `That website returned HTTP ${res.status}. Copy and paste the recipe text below instead.`,
     };
   }
 
-  const html = (await res.text()).slice(0, 1_500_000);
+  const html = await readBoundedText(res, 1_500_000);
+  emitProgress({
+    stage: 'parse',
+    percent: 25,
+    message: 'Checking structured recipe data…',
+  });
   const jsonLdRecipe = extractRecipeFromJsonLd(html);
   if (jsonLdRecipe) {
+    emitProgress({
+      stage: 'parse',
+      percent: 100,
+      message: 'Extracted structured recipe via JSON-LD',
+    });
     logExtractionTiming({
       source: 'web',
       fetchMs,
@@ -286,7 +391,7 @@ export async function runExtractionPipeline(input: {
       status: 'ok',
       extractor: 'jsonld',
       sourceType: 'web',
-      sourceUrl: safeUrl.toString(),
+      sourceUrl: finalUrl.toString(),
       recipe: jsonLdRecipe,
     };
   }
@@ -303,7 +408,7 @@ export async function runExtractionPipeline(input: {
     return {
       status: 'needs_manual_text',
       sourceType: 'web',
-      sourceUrl: safeUrl.toString(),
+      sourceUrl: finalUrl.toString(),
       message:
         'Could not read recipe text from that page. Paste the recipe text below.',
     };
@@ -311,9 +416,24 @@ export async function runExtractionPipeline(input: {
 
   const ogImage = extractOgImage(html);
   let ollamaMs = 0;
-  const recipe = await extractRecipeWithOllama(cleanedText, ogImage, (meta) => {
-    ollamaMs = meta.ollamaMs;
-    modelName = meta.model;
+  const recipe = await extractRecipeWithOllama(
+    cleanedText,
+    ogImage,
+    (meta) => {
+      ollamaMs = meta.ollamaMs;
+      modelName = meta.model;
+    },
+    {
+      onProgress: handleOllamaProgress,
+      onValidating: handleOllamaValidating,
+      signal: options?.signal,
+    },
+  );
+  emitProgress({
+    stage: 'validate',
+    percent: 100,
+    message: 'Recipe ready to review',
+    model: modelName,
   });
   logExtractionTiming({
     source: 'web',
@@ -327,7 +447,7 @@ export async function runExtractionPipeline(input: {
     status: 'ok',
     extractor: 'ollama',
     sourceType: 'web',
-    sourceUrl: safeUrl.toString(),
+    sourceUrl: finalUrl.toString(),
     recipe,
   };
 }

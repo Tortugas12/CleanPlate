@@ -1,15 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
+  decodeHtmlEntities,
   extractRecipeFromJsonLd,
+  guessAisle,
   parseIngredientLine,
   parseIsoDurationMinutes,
   stripHtmlToText,
 } from '@/domain/jsonld';
 
 describe('parseIsoDurationMinutes', () => {
-  it('parses standard ISO-8601 durations', () => {
+  it('parses standard and decimal ISO-8601 durations', () => {
     expect(parseIsoDurationMinutes('PT15M')).toBe(15);
     expect(parseIsoDurationMinutes('PT1H30M')).toBe(90);
+    expect(parseIsoDurationMinutes('PT1.5H')).toBe(90);
+    expect(parseIsoDurationMinutes('PT0.5H')).toBe(30);
     expect(parseIsoDurationMinutes('P0DT2H5M')).toBe(125);
     expect(parseIsoDurationMinutes('PT90S')).toBe(2);
   });
@@ -18,6 +22,31 @@ describe('parseIsoDurationMinutes', () => {
     expect(parseIsoDurationMinutes('1 hr 20 mins')).toBe(80);
     expect(parseIsoDurationMinutes('')).toBeNull();
     expect(parseIsoDurationMinutes(null)).toBeNull();
+  });
+});
+
+describe('decodeHtmlEntities', () => {
+  it('decodes &amp; last to avoid double-unescaping and handles full Unicode code points', () => {
+    expect(decodeHtmlEntities('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
+    expect(decodeHtmlEntities('Mac &amp; Cheese &#x1F355; &#128293;')).toBe(
+      'Mac & Cheese 🍕 🔥',
+    );
+    expect(decodeHtmlEntities('&#99999999;')).toBe('&#99999999;');
+  });
+});
+
+describe('guessAisle', () => {
+  it('classifies compound ingredients without false positives', () => {
+    expect(guessAisle('vanilla ice cream')).toBe('Frozen');
+    expect(guessAisle('ground cumin')).toBe('Spices');
+    expect(guessAisle('ground cinnamon')).toBe('Spices');
+    expect(guessAisle('ground black pepper')).toBe('Spices');
+    expect(guessAisle('apple cider vinegar')).toBe('Pantry & Dry Goods');
+    expect(guessAisle('peanut butter')).toBe('Pantry & Dry Goods');
+    expect(guessAisle('almond butter')).toBe('Pantry & Dry Goods');
+    expect(guessAisle('ground beef')).toBe('Meat & Seafood');
+    expect(guessAisle('unsalted butter')).toBe('Dairy & Eggs');
+    expect(guessAisle('honeycrisp apple')).toBe('Produce');
   });
 });
 
@@ -39,6 +68,24 @@ describe('parseIngredientLine', () => {
     expect(ing3.unit).toBe('clove');
     expect(ing3.name).toBe('garlic');
     expect(ing3.notes).toBe('minced');
+  });
+
+  it('parses dotted units such as tsp., tbsp., and fl. oz.', () => {
+    expect(parseIngredientLine('1 tsp. salt')).toMatchObject({
+      quantity: 1,
+      unit: 'tsp',
+      name: 'salt',
+    });
+    expect(parseIngredientLine('2 fl. oz. chicken broth')).toMatchObject({
+      quantity: 2,
+      unit: 'fl oz',
+      name: 'chicken broth',
+    });
+    expect(parseIngredientLine('1 tbsp. olive oil')).toMatchObject({
+      quantity: 1,
+      unit: 'tbsp',
+      name: 'olive oil',
+    });
   });
 
   it('handles unitless items and parentheticals', () => {

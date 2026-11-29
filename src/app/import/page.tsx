@@ -8,6 +8,7 @@ import {
   Link2,
   Loader2,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { Button, Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
 import {
@@ -25,6 +26,15 @@ interface ExtractApiResponse {
   recipe?: ExtractedRecipeDraft;
   message?: string;
   error?: string;
+}
+
+interface ExtractProgressPayload {
+  stage: 'fetch' | 'parse' | 'ai_load' | 'ai_generate' | 'validate';
+  percent: number;
+  message: string;
+  tokensGenerated?: number;
+  model?: string;
+  elapsedMs: number;
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -53,6 +63,13 @@ function isVideoLinkUrl(rawUrl: string): boolean {
   }
 }
 
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
 function ImportPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -66,11 +83,21 @@ function ImportPageContent() {
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [progressPercent, setProgressPercent] = useState(0);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<RecipeFormInitialValues | null>(null);
   const [extractorBadge, setExtractorBadge] = useState<string | null>(null);
   const autoExtractTriggeredRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight extraction if the user navigates away
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   async function pasteFromClipboard() {
     try {
@@ -88,37 +115,85 @@ function ImportPageContent() {
     }
   }
 
+  const handleCancelExtract = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  }, []);
+
+  const handleExtractResult = useCallback((data: ExtractApiResponse) => {
+    if (data.status === 'needs_manual_text') {
+      setFallbackNotice(
+        data.message ||
+          'Automatic reading was blocked. Paste the video caption or recipe text below.',
+      );
+      setShowRawDrawer(true);
+      return;
+    }
+
+    if (data.status === 'ok' && data.recipe) {
+      setDraft({
+        title: data.recipe.title,
+        sourceUrl: data.sourceUrl || '',
+        sourceType: data.sourceType || 'web',
+        imagePath: null,
+        remoteImageUrl: data.recipe.remoteImageUrl,
+        servings: data.recipe.servings,
+        prepMinutes: data.recipe.prepMinutes,
+        cookMinutes: data.recipe.cookMinutes,
+        ingredients: data.recipe.ingredients,
+        steps: data.recipe.steps,
+        tags: data.recipe.tags,
+        isFavorite: false,
+        notes: data.recipe.notes || '',
+      });
+      setExtractorBadge(
+        data.extractor === 'jsonld'
+          ? 'Extracted cleanly via JSON-LD'
+          : data.extractor === 'themealdb'
+            ? 'Imported cleanly from TheMealDB'
+            : data.extractor === 'ytdlp+ollama'
+              ? 'Extracted via Video Transcript + Local AI'
+              : 'Extracted via Local Ollama AI',
+      );
+    }
+  }, []);
+
   const runExtract = useCallback(
     async (payload: { url?: string; rawText?: string }) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       setError(null);
       setFallbackNotice(null);
       setExtracting(true);
       setElapsedSeconds(0);
+      setProgressPercent(5);
 
       const isRawText = Boolean(payload.rawText);
       const isVideo = Boolean(payload.url && isVideoLinkUrl(payload.url));
       setStatusMessage(
         isRawText
-          ? 'Structuring recipe with local Ollama…'
+          ? 'Sending recipe text to local Ollama AI…'
           : isVideo
-            ? 'Fetching video captions & details…'
+            ? 'Resolving video metadata & captions…'
             : 'Fetching recipe page…',
       );
 
       const startedAt = Date.now();
-      const timerId = window.setInterval(() => {
-        const secs = Math.floor((Date.now() - startedAt) / 1000);
-        setElapsedSeconds(secs);
-        if (!isRawText && secs >= (isVideo ? 5 : 3)) {
-          setStatusMessage('Structuring recipe with local Ollama…');
-        }
+      const elapsedTickId = window.setInterval(() => {
+        setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
       }, 1000);
 
       try {
         const res = await fetch('/api/extract', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
           body: JSON.stringify(payload),
+          signal: controller.signal,
         });
 
         if (res.status === 401) {
@@ -126,57 +201,110 @@ function ImportPageContent() {
           return;
         }
 
-        const data = (await res.json()) as ExtractApiResponse;
-        if (!res.ok) {
-          setError(data.error || 'Could not extract recipe from that source.');
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+        if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+          const data = (await res.json()) as ExtractApiResponse;
+          if (!res.ok) {
+            setError(data.error || 'Could not extract recipe from that source.');
+            return;
+          }
+          handleExtractResult(data);
           return;
         }
 
-        if (data.status === 'needs_manual_text') {
-          setFallbackNotice(
-            data.message ||
-              'Automatic reading was blocked. Paste the video caption or recipe text below.',
-          );
-          setShowRawDrawer(true);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        const processFrame = (rawFrame: string) => {
+          const lines = rawFrame.split(/\r?\n/);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+
+          for (const line of lines) {
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) {
+              eventName = line.slice('event:'.length).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice('data:'.length).trim());
+            }
+          }
+
+          if (dataLines.length === 0) return;
+          const rawData = dataLines.join('\n');
+
+          let parsedData: unknown;
+          try {
+            parsedData = JSON.parse(rawData);
+          } catch {
+            return;
+          }
+
+          if (eventName === 'progress') {
+            const prog = parsedData as ExtractProgressPayload;
+            if (typeof prog.percent === 'number') {
+              setProgressPercent(Math.max(0, Math.min(100, Math.round(prog.percent))));
+            }
+            if (typeof prog.message === 'string' && prog.message) {
+              setStatusMessage(prog.message);
+            }
+            if (typeof prog.elapsedMs === 'number') {
+              setElapsedSeconds(Math.floor(prog.elapsedMs / 1000));
+            }
+          } else if (eventName === 'result') {
+            setProgressPercent(100);
+            handleExtractResult(parsedData as ExtractApiResponse);
+          } else if (eventName === 'error') {
+            const errPayload = parsedData as { error?: string };
+            setError(
+              errPayload.error || 'Could not extract recipe from that source.',
+            );
+          }
+        };
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+
+            buffer += decoder.decode(value, { stream: true });
+            let frameBoundary = buffer.indexOf('\n\n');
+            while (frameBoundary !== -1) {
+              const frame = buffer.slice(0, frameBoundary);
+              buffer = buffer.slice(frameBoundary + 2);
+              processFrame(frame);
+              frameBoundary = buffer.indexOf('\n\n');
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            processFrame(buffer);
+          }
+        } finally {
+          await reader.cancel().catch(() => undefined);
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
           return;
         }
-
-        if (data.status === 'ok' && data.recipe) {
-          setDraft({
-            title: data.recipe.title,
-            sourceUrl: data.sourceUrl || '',
-            sourceType: data.sourceType || 'web',
-            imagePath: null,
-            remoteImageUrl: data.recipe.remoteImageUrl,
-            servings: data.recipe.servings,
-            prepMinutes: data.recipe.prepMinutes,
-            cookMinutes: data.recipe.cookMinutes,
-            ingredients: data.recipe.ingredients,
-            steps: data.recipe.steps,
-            tags: data.recipe.tags,
-            isFavorite: false,
-            notes: data.recipe.notes || '',
-          });
-          setExtractorBadge(
-            data.extractor === 'jsonld'
-              ? 'Extracted cleanly via JSON-LD'
-              : data.extractor === 'themealdb'
-                ? 'Imported cleanly from TheMealDB'
-                : data.extractor === 'ytdlp+ollama'
-                  ? 'Extracted via Video Transcript + Local AI'
-                  : 'Extracted via Local Ollama AI',
-          );
-        }
-      } catch {
         setError('Network error while contacting the CleanPlate server.');
       } finally {
-        window.clearInterval(timerId);
+        window.clearInterval(elapsedTickId);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         setExtracting(false);
         setStatusMessage(null);
+        setProgressPercent(0);
         setElapsedSeconds(0);
       }
     },
-    [router],
+    [handleExtractResult, router],
   );
 
   useEffect(() => {
@@ -299,15 +427,44 @@ function ImportPageContent() {
               <div
                 role="status"
                 aria-live="polite"
-                className="p-3.5 rounded-xl cp-surface-muted flex items-center justify-between gap-3 text-sm font-medium cp-ink"
+                className="p-4 rounded-xl cp-surface-muted border cp-border space-y-3"
               >
-                <div className="flex items-center gap-3">
-                  <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
-                  <span>{statusMessage}</span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-sm font-semibold cp-ink min-w-0">
+                    <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
+                    <span className="truncate">{statusMessage}</span>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="text-xs font-semibold tabular-nums cp-ink-muted">
+                      {progressPercent}% · {formatElapsed(elapsedSeconds)}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleCancelExtract}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Cancel
+                    </Button>
+                  </div>
                 </div>
-                <span className="text-xs font-semibold tabular-nums cp-ink-muted shrink-0">
-                  {elapsedSeconds}s
-                </span>
+                <div
+                  role="progressbar"
+                  aria-label="Recipe extraction progress"
+                  aria-valuenow={progressPercent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="w-full h-2.5 rounded-full overflow-hidden bg-black/10 dark:bg-white/10"
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-300 ease-out"
+                    style={{
+                      width: `${progressPercent}%`,
+                      backgroundColor: 'var(--cp-accent)',
+                    }}
+                  />
+                </div>
               </div>
             ) : null}
 
