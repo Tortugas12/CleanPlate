@@ -220,3 +220,108 @@ describe('buildVideoExtractionText', () => {
     expect(combined).not.toContain('Transcript:');
   });
 });
+
+import {
+  hasRecipeSignals,
+  runExtractionPipeline,
+} from '@/server/extract/pipeline';
+
+describe('hasRecipeSignals & Whisper video fallback', () => {
+  it('rejects short non-recipe social blurbs and accepts real recipe descriptions', () => {
+    expect(
+      hasRecipeSignals(
+        'My best turkey yet! Happy Thanksgiving my loves. This is a 14 pounder! #turkeyrecipe #thanksgivingfood',
+      ),
+    ).toBe(false);
+
+    expect(
+      hasRecipeSignals(
+        'Ingredients: 2 lbs chicken thighs, 4 cloves minced garlic, 2 tbsp olive oil, 1 tsp kosher salt, and 1/2 tsp black pepper. Preheat oven to 400°F and roast for 30 minutes until crispy.',
+      ),
+    ).toBe(true);
+  });
+
+  it('invokes Whisper audio fallback when video has no captions and short blurb, and returns extractedTranscript', async () => {
+    const cleanup = vi.fn(async () => undefined);
+    const downloadVideoAudioFn = vi.fn(async () => ({
+      audioPath: '/tmp/fake-audio.mp3',
+      cleanup,
+    }));
+    const transcribeAudioFn = vi.fn(async () => ({
+      text: 'Start with 2 cups flour, 1 cup milk, 2 eggs, and 1 tsp salt. Whisk until smooth and cook on a buttered skillet for 3 minutes per side.',
+      engine: 'whisper.cpp' as const,
+      model: 'small.en-q5_1',
+      durationMs: 420,
+    }));
+    const extractWithOllamaFn = vi.fn(async () => ({
+      title: 'Skillet Pancakes',
+      servings: 4,
+      prepMinutes: 5,
+      cookMinutes: 10,
+      ingredients: [
+        { id: 'ing-1', quantity: 2, unit: 'cup', name: 'flour', notes: null, aisle: 'Pantry & Dry Goods' },
+      ],
+      steps: [{ id: 'step-1', order: 1, text: 'Whisk and cook on skillet.' }],
+      tags: ['breakfast'],
+      notes: null,
+      remoteImageUrl: null,
+    }));
+
+    const result = await runExtractionPipeline(
+      { url: 'https://www.tiktok.com/@chef/video/7123456789' },
+      {
+        extractVideoTextFn: async () => ({
+          title: 'My best breakfast yet!',
+          description: 'Happy morning loves! #pancakes #fyp',
+          transcript: '',
+          thumbnailUrl: null,
+        }),
+        downloadVideoAudioFn,
+        transcribeAudioFn,
+        extractWithOllamaFn,
+      },
+    );
+
+    expect(downloadVideoAudioFn).toHaveBeenCalledTimes(1);
+    expect(transcribeAudioFn).toHaveBeenCalledTimes(1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(extractWithOllamaFn).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('ok');
+    if (result.status === 'ok') {
+      expect(result.extractor).toBe('ytdlp+whisper+ollama');
+      expect(result.extractedTranscript).toContain('2 cups flour');
+    }
+  });
+
+  it('blocks hallucination and returns needs_manual_text when Whisper finds no spoken recipe', async () => {
+    const cleanup = vi.fn(async () => undefined);
+    const extractWithOllamaFn = vi.fn();
+
+    const result = await runExtractionPipeline(
+      { url: 'https://www.tiktok.com/@chef/video/9876543210' },
+      {
+        extractVideoTextFn: async () => ({
+          title: 'My best turkey yet!',
+          description: 'Happy Thanksgiving my loves. This is a 14 pounder! #turkeyrecipe',
+          transcript: '',
+          thumbnailUrl: null,
+        }),
+        downloadVideoAudioFn: async () => ({
+          audioPath: '/tmp/music-only.mp3',
+          cleanup,
+        }),
+        transcribeAudioFn: async () => ({
+          text: '',
+          engine: 'whisper.cpp' as const,
+          model: 'small.en-q5_1',
+          durationMs: 250,
+        }),
+        extractWithOllamaFn,
+      },
+    );
+
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(extractWithOllamaFn).not.toHaveBeenCalled();
+    expect(result.status).toBe('needs_manual_text');
+  });
+});

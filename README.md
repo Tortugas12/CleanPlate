@@ -133,7 +133,19 @@ Discover searches providers in this priority order:
 3. **DuckDuckGo HTML/Lite** (zero-config fallback)
 4. **TheMealDB Catalog** (automatic fallback if web search is unavailable/rate-limited, and default zero-config recommendations source)
 
-### 6. Optional — Video Cookies (`/data/cookies.txt`)
+### 6. Built-In Audio Transcription (`whisper.cpp`) & Direct Video/Audio Upload
+
+CleanPlate bundles **`whisper.cpp` (`whisper-cli`) + `ffmpeg`** directly inside the CleanPlate Docker image—**no extra containers required**:
+
+- **Automatic Audio Fallback for Captionless Videos:** When a TikTok, Instagram Reel, or YouTube video has no subtitles and its description lacks real recipe details, CleanPlate automatically downloads the audio track, transcribes spoken instructions locally with `whisper.cpp`, and passes the transcript to Ollama (while blocking hallucination on music-only clips).
+- **Zero Idle RAM & Auto-Cached Model:** The GGML model auto-downloads once on first use into `/data/whisper/` (`/mnt/user/appdata/cleanplate/whisper/` on Unraid) so it persists across container updates and uses **0 MB RAM when idle**.
+- **Model Choices (`WHISPER_MODEL`):**
+  - `small.en-q5_1` *(default, ~190 MB)* — high accuracy on culinary terms, measurements, and fractions.
+  - `base.en-q5_1` *(~60 MB)* — faster CPU transcription on lower-power servers.
+- **Direct Video / Audio File Upload:** Use the **Upload Video / Audio** tab on `/import` to upload saved `.mp4`, `.mov`, `.webm`, `.m4a`, `.mp3`, or `.wav` clips (up to 100 MB) directly from your phone or computer—useful for private or platform-blocked videos.
+- **Optional External GPU Whisper Server (`WHISPER_URL`):** Power users who already run an OpenAI-compatible `/v1/audio/transcriptions` server (such as `onerahmet/openai-whisper-asr-webservice` or `speaches`) can set `WHISPER_URL` (and optional `WHISPER_API_KEY`) to offload transcription externally.
+
+### 7. Optional — Video Cookies (`/data/cookies.txt`)
 
 If YouTube, TikTok, or Instagram rate-limits `yt-dlp` from your server IP, export a Netscape-format `cookies.txt` file and place it at `/mnt/user/appdata/cleanplate/cookies.txt` (mounted to `/data/cookies.txt` inside the container). CleanPlate automatically passes `--cookies /data/cookies.txt` whenever that file is present.
 
@@ -197,6 +209,11 @@ This proxies `https://<unraid-host>.<your-tailnet>.ts.net` directly to CleanPlat
 | `OLLAMA_STALL_TIMEOUT_MS` | `60000` | No | Max inactivity between streamed Ollama tokens in ms (`15000..180000`) |
 | `OLLAMA_TIMEOUT_MS` | `300000` | No | Overall Ollama safety timeout ceiling in ms (`15000..600000`) |
 | `OLLAMA_NUM_CTX` | *(auto)* | No | Optional context window override; auto-sized (`2048`/`3072`/`4096`/`6144`) when unset |
+| `WHISPER_MODEL` | `small.en-q5_1` | No | Built-in `whisper.cpp` GGML model auto-cached to `/data/whisper/` (`small.en-q5_1` ~190 MB or `base.en-q5_1` ~60 MB) |
+| `WHISPER_THREADS` | *(auto)* | No | Optional CPU thread count for `whisper-cli` (defaults to `cpus - 1`, capped at `4`) |
+| `WHISPER_MAX_DURATION_SEC` | `900` | No | Max video duration in seconds for automatic audio download & transcription |
+| `WHISPER_URL` | *(blank)* | No | Optional external OpenAI-compatible `/v1/audio/transcriptions` server override |
+| `WHISPER_API_KEY` | *(blank)* | No | Optional API key sent as `Authorization: Bearer` / `X-API-Key` to `WHISPER_URL` |
 | `SEARXNG_URL` | *(blank)* | No | Self-hosted SearXNG URL (e.g. `http://cleanplate-searxng:8080`); requires `json` format enabled |
 | `BRAVE_SEARCH_API_KEY` | *(blank)* | No | Optional Brave Search API key (`X-Subscription-Token`) for web recipe search |
 | `SESSION_SECRET` | — | Yes | 32+ character random hex secret for signing session cookies (`openssl rand -hex 32`) |

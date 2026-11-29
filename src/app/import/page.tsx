@@ -3,11 +3,17 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
+  Check,
+  ChevronDown,
   ClipboardPaste,
+  Copy,
+  FileAudio,
   FileText,
   Link2,
   Loader2,
+  Pencil,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { Button, Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
@@ -18,18 +24,36 @@ import {
 import type { RecipeInput, SourceType } from '@/domain/types';
 import type { ExtractedRecipeDraft } from '@/domain/jsonld';
 
+type ImportMode = 'url' | 'upload' | 'text';
+
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
+
 interface ExtractApiResponse {
   status?: 'ok' | 'needs_manual_text';
-  extractor?: 'jsonld' | 'ollama' | 'ytdlp+ollama' | 'themealdb';
-  sourceType?: SourceType;
+  extractor?:
+    | 'jsonld'
+    | 'ollama'
+    | 'ytdlp+ollama'
+    | 'ytdlp+whisper+ollama'
+    | 'upload+whisper+ollama'
+    | 'themealdb';
+  sourceType?: SourceType | 'video_upload';
   sourceUrl?: string | null;
   recipe?: ExtractedRecipeDraft;
+  extractedTranscript?: string;
   message?: string;
   error?: string;
 }
 
 interface ExtractProgressPayload {
-  stage: 'fetch' | 'parse' | 'ai_load' | 'ai_generate' | 'validate';
+  stage:
+    | 'fetch'
+    | 'audio_download'
+    | 'transcribe'
+    | 'parse'
+    | 'ai_load'
+    | 'ai_generate'
+    | 'validate';
   percent: number;
   message: string;
   tokensGenerated?: number;
@@ -70,16 +94,33 @@ function formatElapsed(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function toPersistedSourceType(
+  sourceType?: SourceType | 'video_upload',
+): SourceType {
+  if (!sourceType || sourceType === 'video_upload') return 'manual';
+  return sourceType;
+}
+
 function ImportPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialQueryUrl = searchParams.get('url')?.trim() ?? '';
 
+  const [mode, setMode] = useState<ImportMode>('url');
   const [url, setUrl] = useState(
     isValidHttpUrl(initialQueryUrl) ? initialQueryUrl : '',
   );
   const [rawText, setRawText] = useState('');
-  const [showRawDrawer, setShowRawDrawer] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadNotes, setUploadNotes] = useState('');
+  const [dragActive, setDragActive] = useState(false);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -88,8 +129,13 @@ function ImportPageContent() {
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<RecipeFormInitialValues | null>(null);
   const [extractorBadge, setExtractorBadge] = useState<string | null>(null);
+  const [extractedTranscript, setExtractedTranscript] = useState<string | null>(
+    null,
+  );
+  const [copiedTranscript, setCopiedTranscript] = useState(false);
   const autoExtractTriggeredRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Abort any in-flight extraction if the user navigates away
   useEffect(() => {
@@ -105,9 +151,10 @@ function ImportPageContent() {
       if (text) {
         if (text.trim().startsWith('http://') || text.trim().startsWith('https://')) {
           setUrl(text.trim());
+          setMode('url');
         } else {
           setRawText(text);
-          setShowRawDrawer(true);
+          setMode('text');
         }
       }
     } catch {
@@ -126,7 +173,7 @@ function ImportPageContent() {
         data.message ||
           'Automatic reading was blocked. Paste the video caption or recipe text below.',
       );
-      setShowRawDrawer(true);
+      setMode('text');
       return;
     }
 
@@ -134,7 +181,7 @@ function ImportPageContent() {
       setDraft({
         title: data.recipe.title,
         sourceUrl: data.sourceUrl || '',
-        sourceType: data.sourceType || 'web',
+        sourceType: toPersistedSourceType(data.sourceType),
         imagePath: null,
         remoteImageUrl: data.recipe.remoteImageUrl,
         servings: data.recipe.servings,
@@ -146,17 +193,117 @@ function ImportPageContent() {
         isFavorite: false,
         notes: data.recipe.notes || '',
       });
+      setExtractedTranscript(data.extractedTranscript?.trim() || null);
       setExtractorBadge(
         data.extractor === 'jsonld'
           ? 'Extracted cleanly via JSON-LD'
           : data.extractor === 'themealdb'
             ? 'Imported cleanly from TheMealDB'
-            : data.extractor === 'ytdlp+ollama'
-              ? 'Extracted via Video Transcript + Local AI'
-              : 'Extracted via Local Ollama AI',
+            : data.extractor === 'ytdlp+whisper+ollama'
+              ? 'Extracted via Whisper Audio Transcription + Local AI'
+              : data.extractor === 'upload+whisper+ollama'
+                ? 'Extracted via Uploaded Media + Whisper + Local AI'
+                : data.extractor === 'ytdlp+ollama'
+                  ? 'Extracted via Video Transcript + Local AI'
+                  : 'Extracted via Local Ollama AI',
       );
     }
-  }, []);
+  }, [setMode]);
+
+  const consumeExtractResponse = useCallback(
+    async (res: Response) => {
+      if (res.status === 401) {
+        router.push('/login');
+        return;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        const data = (await res.json()) as ExtractApiResponse;
+        if (!res.ok) {
+          setError(data.error || 'Could not extract recipe from that source.');
+          return;
+        }
+        handleExtractResult(data);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      const processFrame = (rawFrame: string) => {
+        const lines = rawFrame.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+
+        for (const line of lines) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) {
+            eventName = line.slice('event:'.length).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice('data:'.length).trim());
+          }
+        }
+
+        if (dataLines.length === 0) return;
+        const rawData = dataLines.join('\n');
+
+        let parsedData: unknown;
+        try {
+          parsedData = JSON.parse(rawData);
+        } catch {
+          return;
+        }
+
+        if (eventName === 'progress') {
+          const prog = parsedData as ExtractProgressPayload;
+          if (typeof prog.percent === 'number') {
+            setProgressPercent(Math.max(0, Math.min(100, Math.round(prog.percent))));
+          }
+          if (typeof prog.message === 'string' && prog.message) {
+            setStatusMessage(prog.message);
+          }
+          if (typeof prog.elapsedMs === 'number') {
+            setElapsedSeconds(Math.floor(prog.elapsedMs / 1000));
+          }
+        } else if (eventName === 'result') {
+          setProgressPercent(100);
+          handleExtractResult(parsedData as ExtractApiResponse);
+        } else if (eventName === 'error') {
+          const errPayload = parsedData as { error?: string };
+          setError(
+            errPayload.error || 'Could not extract recipe from that source.',
+          );
+        }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+
+          buffer += decoder.decode(value, { stream: true });
+          let frameBoundary = buffer.indexOf('\n\n');
+          while (frameBoundary !== -1) {
+            const frame = buffer.slice(0, frameBoundary);
+            buffer = buffer.slice(frameBoundary + 2);
+            processFrame(frame);
+            frameBoundary = buffer.indexOf('\n\n');
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          processFrame(buffer);
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    },
+    [handleExtractResult, router],
+  );
 
   const runExtract = useCallback(
     async (payload: { url?: string; rawText?: string }) => {
@@ -166,6 +313,7 @@ function ImportPageContent() {
 
       setError(null);
       setFallbackNotice(null);
+      setExtractedTranscript(null);
       setExtracting(true);
       setElapsedSeconds(0);
       setProgressPercent(5);
@@ -195,96 +343,7 @@ function ImportPageContent() {
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
-
-        if (res.status === 401) {
-          router.push('/login');
-          return;
-        }
-
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-
-        if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
-          const data = (await res.json()) as ExtractApiResponse;
-          if (!res.ok) {
-            setError(data.error || 'Could not extract recipe from that source.');
-            return;
-          }
-          handleExtractResult(data);
-          return;
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-
-        const processFrame = (rawFrame: string) => {
-          const lines = rawFrame.split(/\r?\n/);
-          let eventName = 'message';
-          const dataLines: string[] = [];
-
-          for (const line of lines) {
-            if (!line || line.startsWith(':')) continue;
-            if (line.startsWith('event:')) {
-              eventName = line.slice('event:'.length).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice('data:'.length).trim());
-            }
-          }
-
-          if (dataLines.length === 0) return;
-          const rawData = dataLines.join('\n');
-
-          let parsedData: unknown;
-          try {
-            parsedData = JSON.parse(rawData);
-          } catch {
-            return;
-          }
-
-          if (eventName === 'progress') {
-            const prog = parsedData as ExtractProgressPayload;
-            if (typeof prog.percent === 'number') {
-              setProgressPercent(Math.max(0, Math.min(100, Math.round(prog.percent))));
-            }
-            if (typeof prog.message === 'string' && prog.message) {
-              setStatusMessage(prog.message);
-            }
-            if (typeof prog.elapsedMs === 'number') {
-              setElapsedSeconds(Math.floor(prog.elapsedMs / 1000));
-            }
-          } else if (eventName === 'result') {
-            setProgressPercent(100);
-            handleExtractResult(parsedData as ExtractApiResponse);
-          } else if (eventName === 'error') {
-            const errPayload = parsedData as { error?: string };
-            setError(
-              errPayload.error || 'Could not extract recipe from that source.',
-            );
-          }
-        };
-
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-
-            buffer += decoder.decode(value, { stream: true });
-            let frameBoundary = buffer.indexOf('\n\n');
-            while (frameBoundary !== -1) {
-              const frame = buffer.slice(0, frameBoundary);
-              buffer = buffer.slice(frameBoundary + 2);
-              processFrame(frame);
-              frameBoundary = buffer.indexOf('\n\n');
-            }
-          }
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            processFrame(buffer);
-          }
-        } finally {
-          await reader.cancel().catch(() => undefined);
-        }
+        await consumeExtractResponse(res);
       } catch (err) {
         if (
           controller.signal.aborted ||
@@ -304,8 +363,68 @@ function ImportPageContent() {
         setElapsedSeconds(0);
       }
     },
-    [handleExtractResult, router],
+    [consumeExtractResponse],
   );
+
+  const runUploadExtract = useCallback(async () => {
+    if (!selectedFile) return;
+    if (selectedFile.size > MAX_UPLOAD_BYTES) {
+      setError('Selected file exceeds the 100 MB maximum upload size.');
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setError(null);
+    setFallbackNotice(null);
+    setExtractedTranscript(null);
+    setExtracting(true);
+    setElapsedSeconds(0);
+    setProgressPercent(8);
+    setStatusMessage(`Uploading "${selectedFile.name}" for Whisper transcription…`);
+
+    const startedAt = Date.now();
+    const elapsedTickId = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+      if (uploadNotes.trim()) {
+        formData.append('notes', uploadNotes.trim());
+      }
+
+      const res = await fetch('/api/extract/upload', {
+        method: 'POST',
+        headers: {
+          Accept: 'text/event-stream',
+        },
+        body: formData,
+        signal: controller.signal,
+      });
+      await consumeExtractResponse(res);
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setError('Network error while uploading media to CleanPlate.');
+    } finally {
+      window.clearInterval(elapsedTickId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setExtracting(false);
+      setStatusMessage(null);
+      setProgressPercent(0);
+      setElapsedSeconds(0);
+    }
+  }, [consumeExtractResponse, selectedFile, uploadNotes]);
 
   useEffect(() => {
     if (
@@ -314,10 +433,52 @@ function ImportPageContent() {
       isValidHttpUrl(initialQueryUrl)
     ) {
       autoExtractTriggeredRef.current = true;
+      setMode('url');
       setUrl(initialQueryUrl);
       void runExtract({ url: initialQueryUrl });
     }
   }, [initialQueryUrl, runExtract]);
+
+  function handleFilePicked(file: File | null) {
+    setError(null);
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(
+        `File "${file.name}" (${formatFileSize(file.size)}) exceeds the 100 MB limit.`,
+      );
+      setSelectedFile(null);
+      return;
+    }
+    setSelectedFile(file);
+  }
+
+  async function handleCopyTranscript() {
+    if (!extractedTranscript) return;
+    try {
+      await navigator.clipboard.writeText(extractedTranscript);
+      setCopiedTranscript(true);
+      window.setTimeout(() => setCopiedTranscript(false), 2000);
+    } catch {
+      setError('Could not copy transcript to clipboard.');
+    }
+  }
+
+  function handleEditAndReExtractTranscript() {
+    if (!extractedTranscript) return;
+    const prefill = draft?.title
+      ? `${draft.title}\n\n${extractedTranscript}`
+      : extractedTranscript;
+    setRawText(prefill);
+    setDraft(null);
+    setExtractorBadge(null);
+    setFallbackNotice(
+      'Edit the transcript below (for example, add visual-only measurements) and re-extract with local Ollama AI.',
+    );
+    setMode('text');
+  }
 
   async function handleSaveDraft(payload: RecipeInput) {
     const res = await fetch('/api/recipes', {
@@ -336,6 +497,52 @@ function ImportPageContent() {
     router.push(`/recipes/${data.recipe.id}`);
   }
 
+  const progressBanner =
+    extracting && statusMessage ? (
+      <div
+        role="status"
+        aria-live="polite"
+        className="p-4 rounded-xl cp-surface-muted border cp-border space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-sm font-semibold cp-ink min-w-0">
+            <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
+            <span className="truncate">{statusMessage}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="text-xs font-semibold tabular-nums cp-ink-muted">
+              {progressPercent}% · {formatElapsed(elapsedSeconds)}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={handleCancelExtract}
+            >
+              <X className="w-3.5 h-3.5" />
+              Cancel
+            </Button>
+          </div>
+        </div>
+        <div
+          role="progressbar"
+          aria-label="Recipe extraction progress"
+          aria-valuenow={progressPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="w-full h-2.5 rounded-full overflow-hidden bg-black/10 dark:bg-white/10"
+        >
+          <div
+            className="h-full rounded-full transition-[width] duration-300 ease-out"
+            style={{
+              width: `${progressPercent}%`,
+              backgroundColor: 'var(--cp-accent)',
+            }}
+          />
+        </div>
+      </div>
+    ) : null;
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
@@ -343,8 +550,8 @@ function ImportPageContent() {
           Import Recipe
         </h1>
         <p className="text-sm sm:text-base cp-ink-muted">
-          Paste any recipe blog link, YouTube/TikTok/Instagram video link, or raw
-          recipe text. CleanPlate strips all fluff locally.
+          Paste any recipe blog link, YouTube/TikTok/Instagram video link, upload
+          a saved video/audio clip, or paste raw recipe text.
         </p>
       </div>
 
@@ -365,125 +572,309 @@ function ImportPageContent() {
               onClick={() => {
                 setDraft(null);
                 setExtractorBadge(null);
+                setExtractedTranscript(null);
               }}
             >
               Start Over
             </Button>
           </div>
 
+          {extractedTranscript ? (
+            <details className="group rounded-2xl border cp-border cp-surface overflow-hidden">
+              <summary className="flex items-center justify-between gap-3 px-4 py-3.5 cursor-pointer select-none font-semibold text-sm cp-ink hover:opacity-90 list-none">
+                <span className="flex items-center gap-2">
+                  <FileAudio className="w-4 h-4 cp-accent-text shrink-0" />
+                  View extracted audio transcript
+                </span>
+                <ChevronDown className="w-4 h-4 cp-ink-muted transition-transform group-open:rotate-180 shrink-0" />
+              </summary>
+              <div className="px-4 pb-4 pt-2 border-t cp-border space-y-3">
+                <p className="text-sm cp-ink-muted leading-relaxed whitespace-pre-wrap max-h-56 overflow-y-auto rounded-xl cp-surface-muted p-3">
+                  {extractedTranscript}
+                </p>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleCopyTranscript()}
+                  >
+                    {copiedTranscript ? (
+                      <>
+                        <Check className="w-4 h-4" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        Copy Transcript
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleEditAndReExtractTranscript}
+                  >
+                    <Pencil className="w-4 h-4" />
+                    Edit &amp; Re-extract
+                  </Button>
+                </div>
+              </div>
+            </details>
+          ) : null}
+
           <RecipeForm
             initialValues={draft}
             submitLabel="Save to Cookbook"
             onSubmit={handleSaveDraft}
-            onCancel={() => setDraft(null)}
+            onCancel={() => {
+              setDraft(null);
+              setExtractedTranscript(null);
+            }}
           />
         </div>
       ) : (
         <div className="space-y-5">
-          <Card className="space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="importUrl"
-                className="text-base font-bold cp-ink flex items-center gap-2"
-              >
-                <Link2 className="w-5 h-5 cp-accent-text" />
-                Web or Video Link
-              </label>
-              <Button variant="secondary" size="sm" onClick={pasteFromClipboard}>
-                <ClipboardPaste className="w-4 h-4" />
-                Paste
-              </Button>
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runExtract({ url });
-              }}
-              className="flex flex-col sm:flex-row gap-2.5"
+          {/* Mode Switcher Tabs */}
+          <div
+            role="tablist"
+            aria-label="Import source type"
+            className="grid grid-cols-3 gap-1.5 p-1.5 rounded-2xl cp-surface-muted border cp-border"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'url'}
+              disabled={extracting}
+              onClick={() => setMode('url')}
+              className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                mode === 'url'
+                  ? 'cp-surface cp-ink shadow-sm'
+                  : 'cp-ink-muted hover:cp-ink'
+              }`}
             >
-              <input
-                id="importUrl"
-                type="url"
-                required
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://example.com/recipe or YouTube / TikTok / Instagram URL"
-                className="flex-1 min-h-[52px] px-4 rounded-xl border cp-border cp-surface cp-ink text-base"
-              />
-              <Button type="submit" size="lg" disabled={extracting || !url.trim()}>
-                {extracting ? (
-                  <>
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                    Working…
-                  </>
-                ) : (
-                  'Extract Recipe'
-                )}
-              </Button>
-            </form>
+              <Link2 className="w-4 h-4 shrink-0" />
+              <span className="truncate">URL</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'upload'}
+              disabled={extracting}
+              onClick={() => setMode('upload')}
+              className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                mode === 'upload'
+                  ? 'cp-surface cp-ink shadow-sm'
+                  : 'cp-ink-muted hover:cp-ink'
+              }`}
+            >
+              <Upload className="w-4 h-4 shrink-0" />
+              <span className="truncate">Upload Video / Audio</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'text'}
+              disabled={extracting}
+              onClick={() => setMode('text')}
+              className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                mode === 'text'
+                  ? 'cp-surface cp-ink shadow-sm'
+                  : 'cp-ink-muted hover:cp-ink'
+              }`}
+            >
+              <FileText className="w-4 h-4 shrink-0" />
+              <span className="truncate">Raw Text</span>
+            </button>
+          </div>
 
-            {extracting && statusMessage ? (
-              <div
-                role="status"
-                aria-live="polite"
-                className="p-4 rounded-xl cp-surface-muted border cp-border space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 text-sm font-semibold cp-ink min-w-0">
-                    <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
-                    <span className="truncate">{statusMessage}</span>
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-xs font-semibold tabular-nums cp-ink-muted">
-                      {progressPercent}% · {formatElapsed(elapsedSeconds)}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={handleCancelExtract}
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      Cancel
-                    </Button>
-                  </div>
-                </div>
-                <div
-                  role="progressbar"
-                  aria-label="Recipe extraction progress"
-                  aria-valuenow={progressPercent}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  className="w-full h-2.5 rounded-full overflow-hidden bg-black/10 dark:bg-white/10"
+          {mode === 'url' ? (
+            <Card className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="importUrl"
+                  className="text-base font-bold cp-ink flex items-center gap-2"
                 >
-                  <div
-                    className="h-full rounded-full transition-[width] duration-300 ease-out"
-                    style={{
-                      width: `${progressPercent}%`,
-                      backgroundColor: 'var(--cp-accent)',
-                    }}
-                  />
+                  <Link2 className="w-5 h-5 cp-accent-text" />
+                  Web or Video Link
+                </label>
+                <Button variant="secondary" size="sm" onClick={pasteFromClipboard}>
+                  <ClipboardPaste className="w-4 h-4" />
+                  Paste
+                </Button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runExtract({ url });
+                }}
+                className="flex flex-col sm:flex-row gap-2.5"
+              >
+                <input
+                  id="importUrl"
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://example.com/recipe or YouTube / TikTok / Instagram URL"
+                  className="flex-1 min-h-[52px] px-4 rounded-xl border cp-border cp-surface cp-ink text-base"
+                />
+                <Button type="submit" size="lg" disabled={extracting || !url.trim()}>
+                  {extracting ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      Working…
+                    </>
+                  ) : (
+                    'Extract Recipe'
+                  )}
+                </Button>
+              </form>
+
+              {progressBanner}
+
+              <p className="text-xs cp-ink-muted">
+                Videos without subtitles are automatically transcribed locally
+                using built-in Whisper before structuring with Ollama.
+              </p>
+            </Card>
+          ) : null}
+
+          {mode === 'upload' ? (
+            <Card className="space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold cp-ink flex items-center gap-2">
+                  <FileAudio className="w-5 h-5 cp-accent-text" />
+                  Upload Saved Video or Audio Clip
+                </h2>
+                <p className="text-sm cp-ink-muted">
+                  Upload a downloaded TikTok, Reel, or voice memo (MP4, MOV,
+                  WebM, M4A, MP3, WAV — up to 100 MB). CleanPlate transcribes
+                  speech locally with Whisper and structures the recipe.
+                </p>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  const dropped = e.dataTransfer.files?.[0] ?? null;
+                  handleFilePicked(dropped);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`p-6 rounded-2xl border-2 border-dashed transition-colors cursor-pointer text-center space-y-2 ${
+                  dragActive
+                    ? 'border-[var(--cp-accent)] cp-surface-muted'
+                    : 'cp-border cp-surface hover:cp-surface-muted'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="video/*,audio/*,.mp4,.mov,.webm,.m4a,.mp3,.wav,.ogg"
+                  className="hidden"
+                  onChange={(e) =>
+                    handleFilePicked(e.target.files?.[0] ?? null)
+                  }
+                />
+                <Upload className="w-8 h-8 mx-auto cp-accent-text" />
+                <div className="text-sm font-semibold cp-ink">
+                  {selectedFile
+                    ? selectedFile.name
+                    : 'Tap to choose a video/audio file or drag & drop here'}
+                </div>
+                <div className="text-xs cp-ink-muted">
+                  {selectedFile
+                    ? `${formatFileSize(selectedFile.size)} · Ready to transcribe`
+                    : 'MP4, MOV, WebM, M4A, MP3, WAV · Max 100 MB'}
                 </div>
               </div>
-            ) : null}
 
-            <div className="pt-2 border-t cp-border flex items-center justify-between">
-              <span className="text-sm cp-ink-muted">
-                Have a video caption or copied text instead?
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setShowRawDrawer((v) => !v)}
-              >
-                <FileText className="w-4 h-4" />
-                {showRawDrawer ? 'Hide Paste Box' : 'Paste Recipe Text'}
-              </Button>
-            </div>
-          </Card>
+              {selectedFile ? (
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl cp-surface-muted border cp-border text-sm">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileAudio className="w-4 h-4 cp-accent-text shrink-0" />
+                    <span className="font-medium cp-ink truncate">
+                      {selectedFile.name}
+                    </span>
+                    <span className="text-xs font-semibold px-2 py-0.5 rounded-full cp-surface border cp-border cp-ink-muted shrink-0">
+                      {formatFileSize(selectedFile.size)}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={extracting}
+                    onClick={() => {
+                      setSelectedFile(null);
+                      if (fileInputRef.current) fileInputRef.current.value = '';
+                    }}
+                  >
+                    <X className="w-4 h-4" />
+                  </Button>
+                </div>
+              ) : null}
 
-          {showRawDrawer ? (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="uploadNotes"
+                  className="text-sm font-semibold cp-ink"
+                >
+                  Optional Title or Caption Notes
+                </label>
+                <input
+                  id="uploadNotes"
+                  type="text"
+                  value={uploadNotes}
+                  onChange={(e) => setUploadNotes(e.target.value)}
+                  placeholder="e.g., Crispy Garlic Chicken — 400°F for 25 mins"
+                  className="w-full min-h-[46px] px-3.5 rounded-xl border cp-border cp-surface cp-ink text-sm"
+                />
+              </div>
+
+              {progressBanner}
+
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="lg"
+                  disabled={extracting || !selectedFile}
+                  onClick={() => void runUploadExtract()}
+                >
+                  {extracting ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      Transcribing…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-5 h-5" />
+                      Transcribe &amp; Extract
+                    </>
+                  )}
+                </Button>
+              </div>
+            </Card>
+          ) : null}
+
+          {mode === 'text' ? (
             <Card className="space-y-4">
               <div className="space-y-1">
                 <h2 className="text-lg font-bold cp-ink">
@@ -508,6 +899,8 @@ function ImportPageContent() {
                 placeholder="Paste the Instagram/TikTok caption, notes, or full recipe text here..."
                 className="w-full p-3.5 rounded-xl border cp-border cp-surface cp-ink text-base leading-relaxed"
               />
+
+              {progressBanner}
 
               <div className="flex justify-end">
                 <Button

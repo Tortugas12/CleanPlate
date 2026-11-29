@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -662,5 +662,177 @@ export async function extractVideoTextWithYtDlp(
     } catch {
       // ignore cleanup failures
     }
+  }
+}
+
+const DEFAULT_MAX_AUDIO_DURATION_SEC = 900; // 15 minutes
+const DEFAULT_MAX_AUDIO_SIZE_MB = 50;
+const AUDIO_DOWNLOAD_TIMEOUT_MS = 90_000;
+
+function parseEnvInt(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+export interface DownloadVideoAudioResult {
+  audioPath: string;
+  cleanup: () => Promise<void>;
+}
+
+/**
+ * Downloads only the audio track of a video URL using yt-dlp into an isolated
+ * temp directory, enforcing duration and file-size guardrails plus AbortSignal
+ * cancellation.
+ */
+export async function downloadVideoAudio(
+  url: string,
+  options?: {
+    signal?: AbortSignal;
+    maxDurationSec?: number;
+    maxSizeMb?: number;
+  },
+): Promise<DownloadVideoAudioResult> {
+  if (options?.signal?.aborted) {
+    const err = new Error('Audio download cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
+
+  const maxDurationSec =
+    options?.maxDurationSec ??
+    parseEnvInt('WHISPER_MAX_DURATION_SEC', DEFAULT_MAX_AUDIO_DURATION_SEC, 30, 3600);
+  const maxSizeMb =
+    options?.maxSizeMb ??
+    parseEnvInt('WHISPER_MAX_AUDIO_MB', DEFAULT_MAX_AUDIO_SIZE_MB, 5, 250);
+
+  const targetUrl = await resolveShortVideoUrl(url);
+  const cookiesArgs = await resolveCookiesArgs();
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cp-audio-'));
+  const cleanup = async () => {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  };
+
+  const outputTemplate = path.join(workDir, 'audio.%(ext)s');
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '-f',
+    'bestaudio/best',
+    '-x',
+    '--audio-format',
+    'mp3',
+    '--audio-quality',
+    '5',
+    '--max-filesize',
+    `${maxSizeMb}M`,
+    '--match-filter',
+    `duration <= ${maxDurationSec}`,
+    '--js-runtimes',
+    'node',
+    '--remote-components',
+    'ejs:github',
+    '--extractor-args',
+    'youtube:player_client=tv_downgraded,web,android_vr',
+    ...cookiesArgs,
+    '-o',
+    outputTemplate,
+    targetUrl,
+  ];
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        const err = new Error('Audio download cancelled');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+
+      const child = spawn('yt-dlp', args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let stderr = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderr.length < 4000) {
+          stderr += chunk.toString('utf8');
+        }
+      });
+
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options?.signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        child.kill('SIGKILL');
+        const err = new Error('Audio download cancelled');
+        err.name = 'AbortError';
+        finish(err);
+      };
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(
+          new Error(
+            `yt-dlp audio download timed out after ${Math.round(AUDIO_DOWNLOAD_TIMEOUT_MS / 1000)}s`,
+          ),
+        );
+      }, AUDIO_DOWNLOAD_TIMEOUT_MS);
+
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        finish(
+          new Error(
+            err.code === 'ENOENT'
+              ? 'yt-dlp binary not found for audio download'
+              : `yt-dlp audio download failed: ${err.message}`,
+          ),
+        );
+      });
+
+      child.on('close', (code) => {
+        if (code === 0) {
+          finish();
+        } else {
+          finish(
+            new Error(
+              `yt-dlp audio download exited with code ${code ?? 'unknown'}: ${stderr.trim().slice(0, 300)}`,
+            ),
+          );
+        }
+      });
+    });
+
+    const files = await fs.readdir(workDir);
+    const audioFile = files.find(
+      (f) => !f.endsWith('.part') && !f.endsWith('.ytdl'),
+    );
+    if (!audioFile) {
+      throw new Error(
+        `Video audio could not be downloaded (may exceed ${maxDurationSec}s duration or ${maxSizeMb} MB limit)`,
+      );
+    }
+
+    return {
+      audioPath: path.join(workDir, audioFile),
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
   }
 }

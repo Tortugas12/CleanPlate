@@ -7,8 +7,8 @@ DATA_DIR="${DATA_DIR:-/data}"
 DB_HOST="${DB_HOST:-cleanplate-mariadb}"
 DB_PORT="${DB_PORT:-3306}"
 
-# Ensure /data and uploads exist with requested Unraid PUID/PGID ownership
-mkdir -p "${DATA_DIR}/uploads"
+# Ensure /data, uploads, and whisper model cache exist with requested Unraid PUID/PGID ownership
+mkdir -p "${DATA_DIR}/uploads" "${DATA_DIR}/whisper"
 chown -R "${PUID}:${PGID}" "${DATA_DIR}" /app/.next 2>/dev/null || true
 
 # Wait for MariaDB TCP readiness before running migrations

@@ -67,6 +67,12 @@ services:
       OLLAMA_NUM_PREDICT: 2048
       OLLAMA_STALL_TIMEOUT_MS: 60000
       OLLAMA_TIMEOUT_MS: 300000
+      # Built-in whisper.cpp audio transcription (models auto-downloaded to /data/whisper)
+      WHISPER_MODEL: small.en-q5_1
+      WHISPER_MAX_DURATION_SEC: 900
+      # WHISPER_THREADS: ""
+      # WHISPER_URL: ""
+      # WHISPER_API_KEY: ""
       # Optional self-hosted SearXNG URL (e.g. http://cleanplate-searxng:8080 with --profile searxng)
       SEARXNG_URL: ""
       # Optional Brave Search API key for Discover web search

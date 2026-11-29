@@ -13,6 +13,25 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 RUN npx esbuild src/db/migrate.ts --bundle --platform=node --target=node22 --outfile=dist/migrate.js
 
+FROM node:22-slim AS whisper-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /src/whisper.cpp
+WORKDIR /src/whisper.cpp
+RUN cmake -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_NATIVE=OFF \
+      -DWHISPER_BUILD_EXAMPLES=ON \
+      -DWHISPER_BUILD_TESTS=OFF \
+    && cmake --build build --target whisper-cli -j"$(nproc)" \
+    && /src/whisper.cpp/build/bin/whisper-cli --help >/dev/null
+
 FROM node:22-slim AS runner
 WORKDIR /app
 
@@ -24,24 +43,26 @@ ENV DATA_DIR=/data
 ENV PUID=99
 ENV PGID=100
 
-# Install yt-dlp (for local YouTube/TikTok/Instagram transcript extraction), gosu (PUID/PGID), and curl (HEALTHCHECK)
+# Install yt-dlp (video metadata/audio), ffmpeg (16 kHz WAV extraction), gosu (PUID/PGID), and curl (HEALTHCHECK)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    ffmpeg \
     gosu \
     python3 \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
     && chmod a+rx /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=whisper-builder /src/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/drizzle ./drizzle
 COPY --from=builder /app/dist/migrate.js ./dist/migrate.js
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
-    && mkdir -p /data/uploads
+RUN chmod +x /usr/local/bin/whisper-cli /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /data/uploads /data/whisper
 
 VOLUME ["/data"]
 EXPOSE 3000
