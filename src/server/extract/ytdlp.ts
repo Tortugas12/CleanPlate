@@ -533,7 +533,7 @@ async function fetchYouTubeWatchPageFallback(
 export async function extractVideoTextWithYtDlp(
   url: string,
 ): Promise<VideoMetadataResult> {
-  const targetUrl = await resolveShortVideoUrl(url);
+  const targetUrl = url;
   const prefix = `cp-${crypto.randomUUID()}`;
   const tmpDir = os.tmpdir();
   const outputTemplate = path.join(tmpDir, `${prefix}-%(id)s`);
@@ -632,7 +632,8 @@ export async function extractVideoTextWithYtDlp(
       };
     }
 
-    const tiktokFallback = await fetchTikTokFallback(targetUrl);
+    const resolvedTikTokUrl = await resolveShortVideoUrl(targetUrl);
+    const tiktokFallback = await fetchTikTokFallback(resolvedTikTokUrl);
     if (tiktokFallback) {
       return {
         ...tiktokFallback,
@@ -690,7 +691,8 @@ export interface DownloadVideoAudioResult {
 /**
  * Downloads only the audio track of a video URL using yt-dlp into an isolated
  * temp directory, enforcing duration and file-size guardrails plus AbortSignal
- * cancellation.
+ * cancellation. Passes URLs (including TikTok shortlinks) directly to yt-dlp
+ * so its bundled curl_cffi impersonation resolves them natively.
  */
 export async function downloadVideoAudio(
   url: string,
@@ -713,7 +715,7 @@ export async function downloadVideoAudio(
     options?.maxSizeMb ??
     parseEnvInt('WHISPER_MAX_AUDIO_MB', DEFAULT_MAX_AUDIO_SIZE_MB, 5, 250);
 
-  const targetUrl = await resolveShortVideoUrl(url);
+  const targetUrl = url;
   const cookiesArgs = await resolveCookiesArgs();
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cp-audio-'));
   const cleanup = async () => {

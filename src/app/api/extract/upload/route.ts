@@ -197,6 +197,14 @@ export async function POST(request: Request) {
   }
 
   const encoder = new TextEncoder();
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  const clearHeartbeat = () => {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+  };
+
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false;
@@ -219,12 +227,12 @@ export async function POST(request: Request) {
         }
       };
 
-      const heartbeat = setInterval(() => {
+      heartbeat = setInterval(() => {
         safeEnqueue(': ping\n\n');
       }, HEARTBEAT_INTERVAL_MS);
 
       const onAbort = () => {
-        clearInterval(heartbeat);
+        clearHeartbeat();
         safeClose();
       };
       request.signal.addEventListener('abort', onAbort, { once: true });
@@ -261,12 +269,15 @@ export async function POST(request: Request) {
             );
           }
         } finally {
-          clearInterval(heartbeat);
+          clearHeartbeat();
           request.signal.removeEventListener('abort', onAbort);
           await cleanupTempFile();
           safeClose();
         }
       })();
+    },
+    cancel() {
+      clearHeartbeat();
     },
   });
 

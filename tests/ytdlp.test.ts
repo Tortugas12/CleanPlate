@@ -324,4 +324,30 @@ describe('hasRecipeSignals & Whisper video fallback', () => {
     expect(extractWithOllamaFn).not.toHaveBeenCalled();
     expect(result.status).toBe('needs_manual_text');
   });
+
+  it('falls back cleanly to needs_manual_text mentioning Upload Video / Audio when audio download throws', async () => {
+    const extractWithOllamaFn = vi.fn();
+
+    const result = await runExtractionPipeline(
+      { url: 'https://www.tiktok.com/t/ZP8test123/' },
+      {
+        extractVideoTextFn: async () => ({
+          title: 'Quick dinner clip',
+          description: 'So good! #dinner #fyp',
+          transcript: '',
+          thumbnailUrl: null,
+        }),
+        downloadVideoAudioFn: async () => {
+          throw new Error('yt-dlp audio download exited with code 1: HTTP Error 403');
+        },
+        extractWithOllamaFn,
+      },
+    );
+
+    expect(extractWithOllamaFn).not.toHaveBeenCalled();
+    expect(result.status).toBe('needs_manual_text');
+    if (result.status === 'needs_manual_text') {
+      expect(result.message).toMatch(/Upload Video \/ Audio/i);
+    }
+  });
 });

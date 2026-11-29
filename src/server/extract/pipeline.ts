@@ -346,6 +346,7 @@ export async function runExtractionPipeline(
 
     let transcriptText = videoData.transcript.trim();
     let usedWhisper = false;
+    let audioFallbackFailed = false;
     const descriptionHasRecipe = hasRecipeSignals(videoData.description);
 
     // If captions are missing/sparse AND description lacks recipe signals, fall back to audio download + Whisper
@@ -390,6 +391,7 @@ export async function runExtractionPipeline(
         if (isAbortError(err) || options?.signal?.aborted) {
           throw err;
         }
+        audioFallbackFailed = true;
         console.warn(
           `[extract/pipeline] Whisper audio fallback failed for ${safeUrl.toString()}:`,
           err instanceof Error ? err.message : String(err),
@@ -435,8 +437,9 @@ export async function runExtractionPipeline(
         status: 'needs_manual_text',
         sourceType,
         sourceUrl: safeUrl.toString(),
-        message:
-          'This video has no spoken recipe or written ingredients in its description (it may use on-screen text only). Paste the recipe below to import it.',
+        message: audioFallbackFailed
+          ? 'This platform blocked automatic audio extraction. Paste the recipe text below, or save the clip and use the Upload Video / Audio tab.'
+          : 'This video has no spoken recipe or written ingredients in its description (it may use on-screen text only). Paste the recipe below or use the Upload Video / Audio tab as a backup.',
       };
     }
 

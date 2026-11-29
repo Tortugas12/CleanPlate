@@ -43,15 +43,22 @@ ENV DATA_DIR=/data
 ENV PUID=99
 ENV PGID=100
 
-# Install yt-dlp (video metadata/audio), ffmpeg (16 kHz WAV extraction), gosu (PUID/PGID), and curl (HEALTHCHECK)
+# Install standalone yt-dlp_linux (with bundled curl_cffi for TikTok impersonation), ffmpeg, gosu (PUID/PGID), and curl (HEALTHCHECK)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     ffmpeg \
     gosu \
     python3 \
-    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
+    && ARCH="$(dpkg --print-architecture)" \
+    && case "${ARCH}" in \
+      amd64) YTDLP_BIN="yt-dlp_linux" ;; \
+      arm64) YTDLP_BIN="yt-dlp_linux_aarch64" ;; \
+      *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_BIN}" -o /usr/local/bin/yt-dlp \
+    && chmod +x /usr/local/bin/yt-dlp \
+    && /usr/local/bin/yt-dlp --version \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=whisper-builder /src/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli

@@ -232,6 +232,7 @@ function ImportPageContent() {
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
+      let receivedTerminalEvent = false;
 
       const processFrame = (rawFrame: string) => {
         const lines = rawFrame.split(/\r?\n/);
@@ -269,9 +270,11 @@ function ImportPageContent() {
             setElapsedSeconds(Math.floor(prog.elapsedMs / 1000));
           }
         } else if (eventName === 'result') {
+          receivedTerminalEvent = true;
           setProgressPercent(100);
           handleExtractResult(parsedData as ExtractApiResponse);
         } else if (eventName === 'error') {
+          receivedTerminalEvent = true;
           const errPayload = parsedData as { error?: string };
           setError(
             errPayload.error || 'Could not extract recipe from that source.',
@@ -297,6 +300,11 @@ function ImportPageContent() {
         buffer += decoder.decode();
         if (buffer.trim()) {
           processFrame(buffer);
+        }
+        if (!receivedTerminalEvent) {
+          setError(
+            'Connection closed before extraction finished. Please try again or upload the video file directly.',
+          );
         }
       } finally {
         await reader.cancel().catch(() => undefined);
