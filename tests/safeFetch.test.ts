@@ -156,6 +156,113 @@ describe('safeFetch', () => {
       }),
     ).rejects.toThrow(SafeFetchUrlError);
   });
+
+  it('retries HTTP 402 with Chrome then escalates to Firefox impit profile', async () => {
+    const primaryFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Payment Required', { status: 402 }));
+    const browsersTried: string[] = [];
+    const impitFetch = vi.fn(
+      async (
+        _url: string,
+        _init?: RequestInit,
+        browser?: 'chrome' | 'firefox',
+      ) => {
+        browsersTried.push(browser ?? 'unknown');
+        if (browser === 'chrome') {
+          return new Response('Still 402', { status: 402 });
+        }
+        return new Response('<html>Allrecipes OK</html>', { status: 200 });
+      },
+    );
+
+    const { response } = await safeFetch(
+      'https://www.allrecipes.com/recipe/123/pasta/',
+      {
+        fetchFn: primaryFetch,
+        impitFetchFn: impitFetch,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('<html>Allrecipes OK</html>');
+    expect(browsersTried).toEqual(['chrome', 'firefox']);
+  });
+
+  it('falls back to optional FLARESOLVERR_URL Tier 3 for HTML pages and validates solution.url against SSRF', async () => {
+    const prevUrl = process.env.FLARESOLVERR_URL;
+    process.env.FLARESOLVERR_URL = 'http://flaresolverr:8191';
+
+    try {
+      const primaryFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+      const impitFetch = vi.fn(async () => new Response('Blocked', { status: 403 }));
+      const flareFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'ok',
+            solution: {
+              url: 'https://www.allrecipes.com/recipe/123/pasta/',
+              status: 200,
+              response: '<html><body>Solved Recipe</body></html>',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      const { response, finalUrl } = await safeFetch(
+        'https://www.allrecipes.com/recipe/123/pasta/',
+        {
+          fetchFn: primaryFetch,
+          impitFetchFn: impitFetch,
+          allowFlareSolverr: true,
+          flareSolverrFetchFn: flareFetch,
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('Solved Recipe');
+      expect(finalUrl.toString()).toBe(
+        'https://www.allrecipes.com/recipe/123/pasta/',
+      );
+      expect(flareFetch).toHaveBeenCalledTimes(1);
+      expect(flareFetch.mock.calls[0]?.[0]).toBe('http://flaresolverr:8191/v1');
+
+      // Rejects private SSRF target returned in FlareSolverr solution.url
+      const ssrfFlareFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'ok',
+            solution: {
+              url: 'http://127.0.0.1:8080/internal',
+              status: 200,
+              response: '<html>secret</html>',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      await expect(
+        safeFetch('https://www.allrecipes.com/recipe/123/pasta/', {
+          fetchFn: vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(new Response('Blocked', { status: 402 })),
+          impitFetchFn: vi.fn(async () => new Response('Blocked', { status: 402 })),
+          allowFlareSolverr: true,
+          flareSolverrFetchFn: ssrfFlareFetch,
+        }),
+      ).rejects.toThrow(SafeFetchUrlError);
+    } finally {
+      if (prevUrl === undefined) {
+        delete process.env.FLARESOLVERR_URL;
+      } else {
+        process.env.FLARESOLVERR_URL = prevUrl;
+      }
+    }
+  });
 });
 
 describe('readBoundedText', () => {

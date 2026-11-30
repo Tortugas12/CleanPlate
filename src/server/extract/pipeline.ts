@@ -494,6 +494,8 @@ export async function runExtractionPipeline(
     timeoutMs: 15_000,
     signal: options?.signal,
     fetchFn: input.fetchFn,
+    skipInitialValidation: true,
+    allowFlareSolverr: true,
   });
   const fetchMs = Date.now() - fetchStartedAt;
 

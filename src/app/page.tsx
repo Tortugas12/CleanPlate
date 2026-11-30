@@ -28,6 +28,7 @@ import {
   LoadingSkeleton,
   Modal,
 } from '@/components/ui';
+import { FolderPickerModal } from '@/components/FolderPickerModal';
 import { isRecipeNew } from '@/domain/folders';
 import { computeRecipePantryMatch } from '@/domain/pantryMatch';
 import type {
@@ -51,6 +52,9 @@ export default function RecipeLibraryPage() {
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [pantrySort, setPantrySort] = useState(false);
+
+  // Quick folder assignment modal for any saved recipe card
+  const [pickerRecipeId, setPickerRecipeId] = useState<string | null>(null);
 
   // Manage Folders modal state
   const [manageOpen, setManageOpen] = useState(false);
@@ -553,6 +557,20 @@ export default function RecipeLibraryPage() {
                     </div>
                   )}
 
+                  <button
+                    type="button"
+                    aria-label={`Assign folders for ${recipe.title}`}
+                    title="Assign folders"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPickerRecipeId(recipe.id);
+                    }}
+                    className="absolute top-2.5 left-2.5 w-9 h-9 rounded-full bg-black/55 hover:bg-black/75 text-white flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <Folder className="w-4 h-4" />
+                  </button>
+
                   {recipe.isFavorite ? (
                     <span
                       aria-label="Favorite"
@@ -758,6 +776,33 @@ export default function RecipeLibraryPage() {
           </p>
         </div>
       </Modal>
+
+      {/* Quick Folder Assignment Modal */}
+      {(() => {
+        const pickerRecipe = pickerRecipeId
+          ? recipes.find((r) => r.id === pickerRecipeId) ?? null
+          : null;
+        return (
+          <FolderPickerModal
+            open={Boolean(pickerRecipe)}
+            recipeId={pickerRecipe?.id ?? null}
+            recipeTitle={pickerRecipe?.title}
+            folders={folders}
+            selectedFolderIds={pickerRecipe?.folderIds ?? []}
+            onClose={() => setPickerRecipeId(null)}
+            onChangeFolderIds={(rid, nextIds) => {
+              setRecipes((prev) =>
+                prev.map((r) =>
+                  r.id === rid ? { ...r, folderIds: nextIds } : r,
+                ),
+              );
+            }}
+            onFolderCreated={(created) => {
+              setFolders((prev) => [...prev, created]);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

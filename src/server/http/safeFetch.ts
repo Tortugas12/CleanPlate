@@ -6,8 +6,14 @@ export const BROWSER_USER_AGENT =
 export const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const IMPERSONATE_RETRY_STATUSES = new Set([401, 403, 429, 503]);
+const IMPERSONATE_RETRY_STATUSES = new Set([401, 402, 403, 429, 503]);
+const FIREFOX_FALLBACK_STATUSES = new Set([402, 403]);
+const FLARESOLVERR_RETRY_STATUSES = new Set([402, 403, 503]);
 const DEFAULT_MAX_REDIRECTS = 5;
+const FLARESOLVERR_MAX_TIMEOUT_MS = 30_000;
+const FLARESOLVERR_HTTP_TIMEOUT_MS = 35_000;
+
+export type ImpitBrowserProfile = 'chrome' | 'firefox';
 
 export class SafeFetchUrlError extends Error {
   constructor(message: string) {
@@ -27,8 +33,16 @@ export interface SafeFetchOptions {
   skipInitialValidation?: boolean;
   /** Force browser-TLS impersonation (impit) on the first attempt. */
   impersonate?: boolean;
+  /** Allow optional Tier 3 FlareSolverr fallback for HTML pages when FLARESOLVERR_URL is configured. */
+  allowFlareSolverr?: boolean;
   /** Optional override for impit fetch transport (primarily for unit tests). */
-  impitFetchFn?: typeof fetch;
+  impitFetchFn?: (
+    url: string,
+    init?: RequestInit,
+    browser?: ImpitBrowserProfile,
+  ) => Promise<Response>;
+  /** Optional override for FlareSolverr POST transport (primarily for unit tests). */
+  flareSolverrFetchFn?: typeof fetch;
 }
 
 export interface SafeFetchResult {
@@ -47,27 +61,94 @@ interface ImpitClientLike {
   ) => Promise<Response>;
 }
 
-let impitClientPromise: Promise<ImpitClientLike | null> | null = null;
+const impitClientPromises: Partial<
+  Record<ImpitBrowserProfile, Promise<ImpitClientLike | null>>
+> = {};
 
-async function getImpitClient(): Promise<ImpitClientLike | null> {
-  if (!impitClientPromise) {
-    impitClientPromise = import('impit')
+async function getImpitClient(
+  browser: ImpitBrowserProfile = 'chrome',
+): Promise<ImpitClientLike | null> {
+  if (!impitClientPromises[browser]) {
+    impitClientPromises[browser] = import('impit')
       .then(
         ({ Impit }) =>
           new Impit({
-            browser: 'chrome',
+            browser,
             followRedirects: false,
           }) as unknown as ImpitClientLike,
       )
       .catch((err) => {
         console.warn(
-          '[safeFetch] impit unavailable; falling back to standard fetch:',
+          `[safeFetch] impit (${browser}) unavailable; falling back to standard fetch:`,
           err instanceof Error ? err.message : String(err),
         );
         return null;
       });
   }
-  return impitClientPromise;
+  return impitClientPromises[browser]!;
+}
+
+interface FlareSolverrPayload {
+  status?: string;
+  solution?: {
+    url?: string;
+    status?: number;
+    response?: string;
+  };
+}
+
+async function fetchViaFlareSolverr(
+  targetUrl: URL,
+  externalSignal: AbortSignal | undefined,
+  flareSolverrFetchFn: typeof fetch,
+): Promise<{ response: Response; finalUrl: URL } | null> {
+  const baseUrl = process.env.FLARESOLVERR_URL?.trim();
+  if (!baseUrl) return null;
+
+  const endpoint = `${baseUrl.replace(/\/+$/, '')}/v1`;
+  const signal = buildSignal(FLARESOLVERR_HTTP_TIMEOUT_MS, externalSignal);
+
+  const res = await flareSolverrFetchFn(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      cmd: 'request.get',
+      url: targetUrl.toString(),
+      maxTimeout: FLARESOLVERR_MAX_TIMEOUT_MS,
+    }),
+    ...(signal ? { signal } : {}),
+  });
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+
+  const data = (await res.json().catch(() => null)) as FlareSolverrPayload | null;
+  const html = data?.solution?.response;
+  if (typeof html !== 'string' || html.length === 0) {
+    return null;
+  }
+
+  let resolvedFinalUrl = targetUrl;
+  if (typeof data?.solution?.url === 'string' && data.solution.url.trim()) {
+    resolvedFinalUrl = await validatePublicUrl(data.solution.url.trim());
+  }
+
+  const upstreamStatus =
+    typeof data?.solution?.status === 'number' &&
+    data.solution.status >= 200 &&
+    data.solution.status <= 599
+      ? data.solution.status
+      : 200;
+
+  return {
+    response: new Response(html, {
+      status: upstreamStatus,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    }),
+    finalUrl: resolvedFinalUrl,
+  };
 }
 
 function buildHeaders(
@@ -141,11 +222,12 @@ async function validatePublicUrl(rawUrl: string): Promise<URL> {
 }
 
 /**
- * SSRF-safe outbound HTTP fetch that validates the initial URL and every
+ * SSRF-safe 3-tier outbound HTTP fetch that validates the initial URL and every
  * manual 3xx redirect hop against `assertSafePublicUrl`, sets consistent
- * desktop browser headers, supports timeout + external AbortSignal, and
- * automatically retries blocked (401/403/429/503) responses via Chrome TLS
- * impersonation (`impit`).
+ * desktop browser headers, supports timeout + external AbortSignal, retries
+ * blocked (401/402/403/429/503) responses via Chrome then Firefox TLS
+ * impersonation (`impit`), and optionally falls back to self-hosted
+ * FlareSolverr (`FLARESOLVERR_URL`) for JS-challenged HTML recipe pages.
  */
 export async function safeFetch(
   rawUrl: string,
@@ -160,7 +242,9 @@ export async function safeFetch(
     fetchFn = fetch,
     skipInitialValidation = false,
     impersonate = false,
+    allowFlareSolverr = false,
     impitFetchFn,
+    flareSolverrFetchFn = fetch,
   } = options;
 
   const headers = buildHeaders(customHeaders);
@@ -179,23 +263,29 @@ export async function safeFetch(
 
   let currentMethod = method;
   let redirectCount = 0;
-  let useImpersonation = impersonate;
+  let activeImpitBrowser: ImpitBrowserProfile | null = impersonate
+    ? 'chrome'
+    : null;
   const canUseImpersonation = fetchFn === fetch || Boolean(impitFetchFn);
 
   const executeTransport = async (
     urlStr: string,
-    viaImpit: boolean,
+    impitBrowser: ImpitBrowserProfile | null,
   ): Promise<Response | null> => {
-    if (viaImpit) {
+    if (impitBrowser) {
       if (impitFetchFn) {
-        return impitFetchFn(urlStr, {
-          method: currentMethod,
-          headers,
-          redirect: 'manual',
-          ...(combinedSignal ? { signal: combinedSignal } : {}),
-        });
+        return impitFetchFn(
+          urlStr,
+          {
+            method: currentMethod,
+            headers,
+            redirect: 'manual',
+            ...(combinedSignal ? { signal: combinedSignal } : {}),
+          },
+          impitBrowser,
+        );
       }
-      const client = await getImpitClient();
+      const client = await getImpitClient(impitBrowser);
       if (!client) return null;
       return client.fetch(urlStr, {
         method: currentMethod,
@@ -215,34 +305,58 @@ export async function safeFetch(
   while (true) {
     let response = await executeTransport(
       currentUrl.toString(),
-      useImpersonation && canUseImpersonation,
+      canUseImpersonation ? activeImpitBrowser : null,
     );
 
     // If impit was requested upfront but unavailable, fall back to standard fetch
     if (!response) {
-      useImpersonation = false;
-      response = (await executeTransport(currentUrl.toString(), false))!;
+      activeImpitBrowser = null;
+      response = (await executeTransport(currentUrl.toString(), null))!;
     }
 
-    // Automatically fall back to impit Chrome TLS impersonation on bot-block status codes
+    // Tier 2a: Automatically fall back to impit Chrome TLS impersonation on bot-block status codes
     if (
-      !useImpersonation &&
+      activeImpitBrowser === null &&
       canUseImpersonation &&
       IMPERSONATE_RETRY_STATUSES.has(response.status)
     ) {
-      const impitResponse = await executeTransport(currentUrl.toString(), true).catch(
-        (err) => {
-          console.warn(
-            `[safeFetch] impit retry failed for ${currentUrl.hostname}:`,
-            err instanceof Error ? err.message : String(err),
-          );
-          return null;
-        },
-      );
-      if (impitResponse) {
+      const chromeResponse = await executeTransport(
+        currentUrl.toString(),
+        'chrome',
+      ).catch((err) => {
+        console.warn(
+          `[safeFetch] impit (chrome) retry failed for ${currentUrl.hostname}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      });
+      if (chromeResponse) {
         await response.body?.cancel().catch(() => undefined);
-        useImpersonation = true;
-        response = impitResponse;
+        activeImpitBrowser = 'chrome';
+        response = chromeResponse;
+      }
+    }
+
+    // Tier 2b: If Chrome impersonation still receives 402/403, retry once with Firefox profile
+    if (
+      activeImpitBrowser === 'chrome' &&
+      canUseImpersonation &&
+      FIREFOX_FALLBACK_STATUSES.has(response.status)
+    ) {
+      const firefoxResponse = await executeTransport(
+        currentUrl.toString(),
+        'firefox',
+      ).catch((err) => {
+        console.warn(
+          `[safeFetch] impit (firefox) retry failed for ${currentUrl.hostname}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      });
+      if (firefoxResponse) {
+        await response.body?.cancel().catch(() => undefined);
+        activeImpitBrowser = 'firefox';
+        response = firefoxResponse;
       }
     }
 
@@ -271,6 +385,35 @@ export async function safeFetch(
         currentMethod = 'GET';
       }
       continue;
+    }
+
+    // Tier 3: Optional FlareSolverr fallback for JS-challenged HTML recipe pages
+    if (
+      allowFlareSolverr &&
+      currentMethod === 'GET' &&
+      FLARESOLVERR_RETRY_STATUSES.has(response.status) &&
+      process.env.FLARESOLVERR_URL?.trim()
+    ) {
+      try {
+        const solved = await fetchViaFlareSolverr(
+          currentUrl,
+          externalSignal,
+          flareSolverrFetchFn,
+        );
+        if (solved) {
+          await response.body?.cancel().catch(() => undefined);
+          return solved;
+        }
+      } catch (err) {
+        if (err instanceof SafeFetchUrlError) {
+          await response.body?.cancel().catch(() => undefined);
+          throw err;
+        }
+        console.warn(
+          `[safeFetch] FlareSolverr fallback failed for ${currentUrl.hostname}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     }
 
     // Also guard against custom fetchFn mocks that return a redirected final response.url
