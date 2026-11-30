@@ -252,6 +252,115 @@ function normalizeFractions(text: string): string {
   return result.replace(/\s+/g, ' ').trim();
 }
 
+function isFullyWrappedInParens(text: string): boolean {
+  if (!text.startsWith('(') || !text.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0 && i < text.length - 1) {
+        return false;
+      }
+    }
+  }
+  return depth === 0;
+}
+
+function unwrapOuterParens(text: string): string {
+  let current = text.trim();
+  while (isFullyWrappedInParens(current)) {
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+/**
+ * Extracts inline, trailing, and nested parenthetical remarks from an ingredient name
+ * and merges them cleanly into `notes`, collapsing redundant outer double parentheses.
+ */
+export function splitParentheticalNotes(
+  rawName: string,
+  existingNotes: string | null = null,
+): { name: string; notes: string | null } {
+  const input = rawName.trim();
+  const baseNotes = existingNotes?.trim() || null;
+  if (!input || !input.includes('(')) {
+    return { name: input, notes: baseNotes };
+  }
+
+  const nameParts: string[] = [];
+  const extractedNotes: string[] = [];
+
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === '(') {
+      let depth = 1;
+      let j = i + 1;
+      while (j < input.length && depth > 0) {
+        if (input[j] === '(') depth += 1;
+        else if (input[j] === ')') depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        const inner = unwrapOuterParens(input.slice(i + 1, j - 1));
+        if (inner) {
+          extractedNotes.push(inner);
+        }
+        i = j;
+        continue;
+      }
+      // Unclosed parenthesis: keep remainder as part of the name
+      nameParts.push(input.slice(i));
+      break;
+    }
+    nameParts.push(input[i] ?? '');
+    i += 1;
+  }
+
+  const cleanedName = nameParts
+    .join('')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,;:])/g, '$1')
+    .replace(/^[,;:\s-]+|[,;:\s-]+$/g, '')
+    .trim();
+
+  if (!cleanedName) {
+    const unwrapped = unwrapOuterParens(input);
+    return {
+      name: unwrapped || input,
+      notes: baseNotes,
+    };
+  }
+
+  const noteSegments: string[] = [];
+  const seen = new Set<string>();
+  const addNote = (seg: string) => {
+    const trimmed = seg.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      noteSegments.push(trimmed);
+    }
+  };
+
+  if (baseNotes) {
+    for (const part of baseNotes.split(/\s*;\s*/)) {
+      addNote(part);
+    }
+  }
+  for (const seg of extractedNotes) {
+    addNote(seg);
+  }
+
+  return {
+    name: cleanedName,
+    notes: noteSegments.length > 0 ? noteSegments.join('; ') : null,
+  };
+}
+
 export function parseIngredientLine(rawLine: string, index = 0): Ingredient {
   const decoded = decodeHtmlEntities(rawLine).replace(/\s+/g, ' ').trim();
   const normalized = normalizeFractions(decoded);
@@ -311,6 +420,11 @@ export function parseIngredientLine(rawLine: string, index = 0): Ingredient {
 
   // Remove leading "of " after unit
   rest = rest.replace(/^of\s+/i, '').trim();
+
+  // Extract inline/trailing/nested parenthetical remarks into notes before comma splitting
+  const parenSplit = splitParentheticalNotes(rest, notes);
+  rest = parenSplit.name;
+  notes = parenSplit.notes;
 
   // Split comma notes (e.g., "yellow onion, finely diced")
   const commaIdx = rest.indexOf(',');

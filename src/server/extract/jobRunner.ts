@@ -6,9 +6,11 @@ import { db } from '@/db';
 import { extractionJobs } from '@/db/schema';
 import { broadcastHouseholdEvent } from '@/server/events';
 import { getDataDir, sendPushToUser, type PushNotificationPayload } from '@/server/push';
+import { formatNetworkError } from '@/server/http/safeFetch';
 import {
   refineGlutenFreeSteps,
   type GlutenFreeRefineInput,
+  type GlutenFreeRefinedIngredient,
 } from './glutenFreeRefine';
 import {
   runExtractionPipeline,
@@ -32,6 +34,8 @@ export type ExtractionJobStatus =
 export interface GlutenFreeJobPayload {
   recipeId?: string | null;
   title: string;
+  prepMinutes?: number | null;
+  cookMinutes?: number | null;
   ingredients: GlutenFreeRefineInput['ingredients'];
   steps: string[];
   changes: GlutenFreeRefineInput['changes'];
@@ -42,6 +46,10 @@ export interface GlutenFreeJobResult {
   extractor: 'ollama';
   sourceType: 'gluten_free';
   steps: string[];
+  ingredients?: GlutenFreeRefinedIngredient[];
+  prepMinutes?: number | null;
+  cookMinutes?: number | null;
+  adjustments: string[];
   notes: string | null;
   recipeId: string | null;
 }
@@ -159,6 +167,8 @@ export interface JobRunnerDeps {
   broadcastFn?: (householdId: string) => void;
   tmpUploadsDir?: string;
   progressThrottleMs?: number;
+  networkRetryDelayMs?: number;
+  fastLaneStaggerMs?: number;
 }
 
 interface RunnerGlobalState {
@@ -187,6 +197,8 @@ const FAST_LANE_CONCURRENCY = 2;
 const HEAVY_LANE_CONCURRENCY = 1;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
 const DEFAULT_PROGRESS_THROTTLE_MS = 750;
+const DEFAULT_JOB_NETWORK_RETRY_DELAY_MS = 500;
+const DEFAULT_FAST_LANE_STAGGER_MS = 100;
 const RESTART_ERROR_MESSAGE =
   'Interrupted by server restart. Tap Retry to run again.';
 const HEAVY_VIDEO_HOST_REGEX =
@@ -653,7 +665,7 @@ export async function recoverInterruptedJobs(
     );
     if (recovered > 0) {
       console.info(
-        `[extract/jobRunner] Marked ${recovered} interrupted running job(s) as failed.`,
+        `[extract/jobRunner] Recovered ${recovered} interrupted running job(s).`,
       );
     }
   } catch (err) {
@@ -690,6 +702,41 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
 
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error) || isAbortError(err)) return false;
+  const msg = `${err.message} ${formatNetworkError(err)}`.toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnrefused') ||
+    msg.includes('epipe') ||
+    msg.includes('enotfound') ||
+    msg.includes('eai_again') ||
+    msg.includes('socket hang up') ||
+    msg.includes('und_err_connect_timeout') ||
+    msg.includes('und_err_socket') ||
+    msg.includes('network error') ||
+    msg.includes('network connection failed')
+  );
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function processSingleJob(
   job: ExtractionJobRecord,
   deps: JobRunnerDeps,
@@ -705,6 +752,8 @@ async function processSingleJob(
     ((householdId: string) =>
       broadcastHouseholdEvent(householdId, 'extract_job_updated'));
   const throttleMs = deps.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+  const networkRetryDelayMs =
+    deps.networkRetryDelayMs ?? DEFAULT_JOB_NETWORK_RETRY_DELAY_MS;
 
   const controller = new AbortController();
   state.activeControllers.set(job.id, controller);
@@ -747,16 +796,19 @@ async function processSingleJob(
         throw new Error('Gluten-free refinement payload is missing.');
       }
       const runGfRefine = deps.refineGlutenFreeStepsFn ?? refineGlutenFreeSteps;
+      const startedAt = Date.now();
       onProgress({
         stage: 'ai_load',
-        percent: 25,
-        message: 'Refining gluten-free steps with local AI…',
+        percent: 10,
+        message: 'Evaluating gluten-free ratios, times & steps with local AI…',
         elapsedMs: 0,
       });
 
       const refined = await runGfRefine(
         {
           title: gf.title,
+          prepMinutes: gf.prepMinutes ?? null,
+          cookMinutes: gf.cookMinutes ?? null,
           ingredients: gf.ingredients,
           steps: gf.steps,
           changes: gf.changes,
@@ -766,14 +818,25 @@ async function processSingleJob(
           onProgress: (info) => {
             onProgress({
               stage: info.phase === 'loading' ? 'ai_load' : 'ai_generate',
-              percent: Math.min(90, 30 + Math.round(info.tokensGenerated / 8)),
+              percent:
+                info.phase === 'loading'
+                  ? 20
+                  : Math.min(90, 25 + Math.round(info.tokensGenerated / 6)),
               message:
                 info.phase === 'loading'
                   ? `Loading ${info.model}…`
-                  : `Refining gluten-free steps (${info.tokensGenerated} tokens)…`,
+                  : `Refining gluten-free ratios, times & steps (${info.tokensGenerated} tokens)…`,
               elapsedMs: info.elapsedMs,
               tokensGenerated: info.tokensGenerated,
               model: info.model,
+            });
+          },
+          onValidating: () => {
+            onProgress({
+              stage: 'validate',
+              percent: 95,
+              message: 'Validating gluten-free ratios, times & steps…',
+              elapsedMs: Date.now() - startedAt,
             });
           },
         },
@@ -789,6 +852,14 @@ async function processSingleJob(
         extractor: 'ollama',
         sourceType: 'gluten_free',
         steps: refined.steps,
+        ...(refined.ingredients ? { ingredients: refined.ingredients } : {}),
+        ...(refined.prepMinutes !== undefined
+          ? { prepMinutes: refined.prepMinutes }
+          : {}),
+        ...(refined.cookMinutes !== undefined
+          ? { cookMinutes: refined.cookMinutes }
+          : {}),
+        adjustments: refined.adjustments ?? [],
         notes: refined.notes,
         recipeId: gf.recipeId ?? null,
       };
@@ -797,15 +868,15 @@ async function processSingleJob(
         status: 'completed',
         stage: 'done',
         percent: 100,
-        message: 'Gluten-free steps ready',
+        message: 'Gluten-free refinement ready',
         resultJson: JSON.stringify(gfResult),
         error: null,
         completedAt: new Date(),
       });
       broadcast(job.householdId);
       await sendPush(job.userId, {
-        title: 'Gluten-Free Steps Ready!',
-        body: `Refined gluten-free steps for ${gf.title} are ready.`,
+        title: 'Gluten-Free Refinement Ready!',
+        body: `Gluten-free ratios, times & steps for ${gf.title} are ready.`,
         url: gf.recipeId
           ? `/recipes/${gf.recipeId}/edit?gfJob=${job.id}`
           : `/import?job=${job.id}`,
@@ -831,16 +902,45 @@ async function processSingleJob(
         },
       );
     } else {
-      result = await runPipeline(
-        {
-          url: payload.url,
-          rawText: payload.rawText,
-        },
-        {
-          signal: controller.signal,
-          onProgress,
-        },
-      );
+      const executePipeline = () =>
+        runPipeline(
+          {
+            url: payload.url,
+            rawText: payload.rawText,
+          },
+          {
+            signal: controller.signal,
+            onProgress,
+          },
+        );
+
+      try {
+        result = await executePipeline();
+      } catch (firstErr) {
+        if (
+          job.sourceType === 'url' &&
+          isTransientNetworkError(firstErr) &&
+          !controller.signal.aborted &&
+          !state.cancelledIds.has(job.id)
+        ) {
+          console.warn(
+            `[extract/jobRunner] Transient network error for job ${job.id} (${formatNetworkError(firstErr)}); retrying once…`,
+          );
+          onProgress({
+            stage: 'fetch',
+            percent: 12,
+            message: 'Connection hiccup — retrying recipe fetch…',
+            elapsedMs: 0,
+          });
+          await sleepWithAbort(networkRetryDelayMs, controller.signal);
+          if (controller.signal.aborted || state.cancelledIds.has(job.id)) {
+            return;
+          }
+          result = await executePipeline();
+        } else {
+          throw firstErr;
+        }
+      }
     }
 
     await pendingProgressChain;
@@ -897,7 +997,9 @@ async function processSingleJob(
     }
 
     const errorMessage =
-      err instanceof Error ? err.message : 'Recipe extraction failed';
+      err instanceof Error
+        ? formatNetworkError(err)
+        : 'Recipe extraction failed';
     await store.finishJob(job.id, {
       status: 'failed',
       stage: 'failed',
@@ -945,6 +1047,7 @@ function spawnLaneWorker(
   lane: ExtractionJobLane,
   store: JobRunnerStore,
   deps: JobRunnerDeps,
+  initialDelayMs = 0,
 ): Promise<void> {
   const state = getRunnerState();
   if (lane === 'fast') {
@@ -955,6 +1058,9 @@ function spawnLaneWorker(
 
   const workerPromise = (async () => {
     try {
+      if (initialDelayMs > 0) {
+        await sleepWithAbort(initialDelayMs);
+      }
       while (true) {
         const nextJob = await claimNextLocked(store, lane);
         if (!nextJob) break;
@@ -984,6 +1090,7 @@ function spawnLaneWorker(
 export function kickJobRunner(deps: JobRunnerDeps = {}): Promise<void> {
   const state = getRunnerState();
   const store = deps.store ?? createDrizzleJobStore();
+  const staggerMs = deps.fastLaneStaggerMs ?? DEFAULT_FAST_LANE_STAGGER_MS;
 
   return (async () => {
     if (!state.initialized) {
@@ -1000,10 +1107,11 @@ export function kickJobRunner(deps: JobRunnerDeps = {}): Promise<void> {
 
     const spawned: Promise<void>[] = [];
     while (state.fastActive < FAST_LANE_CONCURRENCY) {
-      spawned.push(spawnLaneWorker('fast', store, deps));
+      const delay = state.fastActive > 0 ? staggerMs : 0;
+      spawned.push(spawnLaneWorker('fast', store, deps, delay));
     }
     while (state.heavyActive < HEAVY_LANE_CONCURRENCY) {
-      spawned.push(spawnLaneWorker('heavy', store, deps));
+      spawned.push(spawnLaneWorker('heavy', store, deps, 0));
     }
 
     if (spawned.length > 0) {

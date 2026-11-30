@@ -554,24 +554,71 @@ describe('Background extraction jobRunner', () => {
     await expect(fs.access(orphanFile)).rejects.toThrow();
   });
 
-  it('executes gluten_free background jobs, saves refined steps, and sends push notifications', async () => {
+  it('executes gluten_free background jobs with progress, ratio/time adjustments, and push notifications', async () => {
     const { store, rows } = createInMemoryStore();
     const pushes: PushNotificationPayload[] = [];
+    const stagesSeen: string[] = [];
+
+    const origUpdate = store.updateJobProgress.bind(store);
+    store.updateJobProgress = async (jobId, patch) => {
+      stagesSeen.push(`${patch.stage}:${patch.percent}`);
+      await origUpdate(jobId, patch);
+    };
 
     const deps: JobRunnerDeps = {
       store,
+      progressThrottleMs: 0,
       broadcastFn: () => undefined,
       sendPushFn: async (_uid, payload) => {
         pushes.push(payload);
       },
-      refineGlutenFreeStepsFn: async () => ({
-        steps: [
-          'Whisk GF 1-to-1 flour and let batter rest 10 minutes.',
-          'Bake until golden.',
-        ],
-        notes: 'Resting GF batter prevents grittiness.',
-        model: 'qwen2.5:3b',
-      }),
+      refineGlutenFreeStepsFn: async (_input, options) => {
+        options?.onProgress?.({
+          phase: 'loading',
+          tokensGenerated: 0,
+          elapsedMs: 10,
+          model: 'qwen2.5:3b',
+        });
+        options?.onProgress?.({
+          phase: 'generating',
+          tokensGenerated: 60,
+          elapsedMs: 120,
+          model: 'qwen2.5:3b',
+        });
+        options?.onValidating?.();
+        return {
+          steps: [
+            'Whisk GF 1-to-1 flour with milk and let batter rest 15 minutes.',
+            'Cook on medium-low heat until golden.',
+          ],
+          ingredients: [
+            {
+              id: 'ing-1',
+              quantity: 1.25,
+              unit: 'cup',
+              name: '1:1 gluten-free baking flour',
+              notes: null,
+              aisle: 'Pantry & Dry Goods',
+            },
+            {
+              id: 'ing-2',
+              quantity: 1.25,
+              unit: 'cup',
+              name: 'milk',
+              notes: 'extra 1/4 cup for GF hydration',
+              aisle: 'Dairy & Eggs',
+            },
+          ],
+          prepMinutes: 25,
+          cookMinutes: 15,
+          adjustments: [
+            'Added 1/4 cup extra milk to account for GF flour absorption',
+            'Increased prep time by 15 minutes for batter hydration rest',
+          ],
+          notes: 'Resting GF batter prevents grittiness.',
+          model: 'qwen2.5:3b',
+        };
+      },
     };
 
     await store.insertJob({
@@ -584,7 +631,12 @@ describe('Background extraction jobRunner', () => {
         glutenFree: {
           recipeId: '11111111-1111-1111-1111-111111111111',
           title: 'Pancakes',
-          ingredients: [{ name: 'GF 1-to-1 flour' }],
+          prepMinutes: 10,
+          cookMinutes: 15,
+          ingredients: [
+            { id: 'ing-1', quantity: 1.25, unit: 'cup', name: 'GF 1-to-1 flour' },
+            { id: 'ing-2', quantity: 1, unit: 'cup', name: 'milk' },
+          ],
           steps: ['Whisk flour.', 'Cook.'],
           changes: [{ original: 'flour', replacement: 'GF 1-to-1 flour' }],
         },
@@ -595,19 +647,101 @@ describe('Background extraction jobRunner', () => {
 
     const finished = rows.get('gf-1');
     expect(finished?.status).toBe('completed');
+    expect(stagesSeen.some((s) => s.startsWith('ai_load:'))).toBe(true);
+    expect(stagesSeen.some((s) => s.startsWith('ai_generate:'))).toBe(true);
+    expect(stagesSeen.some((s) => s.startsWith('validate:'))).toBe(true);
+
     const parsedResult = JSON.parse(finished!.resultJson!) as {
       status: string;
       sourceType: string;
       steps: string[];
+      ingredients?: Array<{ id?: string; quantity: number | null; name: string }>;
+      prepMinutes?: number | null;
+      cookMinutes?: number | null;
+      adjustments: string[];
       notes: string | null;
       recipeId: string | null;
     };
     expect(parsedResult.status).toBe('ok');
     expect(parsedResult.sourceType).toBe('gluten_free');
     expect(parsedResult.steps).toHaveLength(2);
+    expect(parsedResult.ingredients).toHaveLength(2);
+    expect(parsedResult.prepMinutes).toBe(25);
+    expect(parsedResult.cookMinutes).toBe(15);
+    expect(parsedResult.adjustments).toHaveLength(2);
     expect(parsedResult.notes).toContain('grittiness');
     expect(pushes).toHaveLength(1);
-    expect(pushes[0]?.title).toBe('Gluten-Free Steps Ready!');
+    expect(pushes[0]?.title).toBe('Gluten-Free Refinement Ready!');
+  });
+
+  it('retries a url job once on transient fetch failed error and unwraps cause on persistent failure', async () => {
+    const { store, rows } = createInMemoryStore();
+    let attempts = 0;
+
+    await store.insertJob({
+      id: 'url-transient-1',
+      householdId: 'hh-1',
+      userId: 'u-1',
+      sourceType: 'url',
+      sourceLabel: 'https://example.com/flaky',
+      payloadJson: JSON.stringify({ url: 'https://example.com/flaky' }),
+    });
+
+    await kickJobRunner({
+      store,
+      networkRetryDelayMs: 0,
+      fastLaneStaggerMs: 0,
+      broadcastFn: () => undefined,
+      sendPushFn: async () => undefined,
+      runExtractionPipelineFn: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          const cause = Object.assign(new Error('read ECONNRESET'), {
+            code: 'ECONNRESET',
+          });
+          throw new TypeError('fetch failed', { cause });
+        }
+        return {
+          status: 'ok',
+          extractor: 'jsonld',
+          sourceType: 'web',
+          sourceUrl: 'https://example.com/flaky',
+          recipe: makeDraft('Recovered Flaky Recipe'),
+        };
+      },
+    });
+
+    expect(attempts).toBe(2);
+    expect(rows.get('url-transient-1')?.status).toBe('completed');
+
+    // Persistent failure must unwrap err.cause and never store bare "fetch failed"
+    await store.insertJob({
+      id: 'url-persistent-fail',
+      householdId: 'hh-1',
+      userId: 'u-1',
+      sourceType: 'url',
+      sourceLabel: 'https://example.com/down',
+      payloadJson: JSON.stringify({ url: 'https://example.com/down' }),
+    });
+
+    await kickJobRunner({
+      store,
+      networkRetryDelayMs: 0,
+      fastLaneStaggerMs: 0,
+      broadcastFn: () => undefined,
+      sendPushFn: async () => undefined,
+      runExtractionPipelineFn: async () => {
+        const cause = Object.assign(new Error('Connect Timeout Error'), {
+          code: 'UND_ERR_CONNECT_TIMEOUT',
+        });
+        throw new TypeError('fetch failed', { cause });
+      },
+    });
+
+    const failedRow = rows.get('url-persistent-fail');
+    expect(failedRow?.status).toBe('failed');
+    expect(failedRow?.error).toContain('UND_ERR_CONNECT_TIMEOUT');
+    expect(failedRow?.error).not.toBe('fetch failed');
   });
 
   it('enqueues a url job and exposes sourceUrl on queued summary', async () => {

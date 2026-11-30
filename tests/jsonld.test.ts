@@ -5,6 +5,7 @@ import {
   guessAisle,
   parseIngredientLine,
   parseIsoDurationMinutes,
+  splitParentheticalNotes,
   stripHtmlToText,
 } from '@/domain/jsonld';
 
@@ -99,6 +100,76 @@ describe('parseIngredientLine', () => {
     expect(unitless.quantity).toBeNull();
     expect(unitless.unit).toBeNull();
     expect(unitless.name).toBe('Salt and black pepper to taste');
+
+    const nested = parseIngredientLine(
+      '1 cup unsalted butter (room temperature (227g))',
+    );
+    expect(nested).toMatchObject({
+      quantity: 1,
+      unit: 'cup',
+      name: 'unsalted butter',
+      notes: 'room temperature (227g)',
+      aisle: 'Dairy & Eggs',
+    });
+
+    const doubleParen = parseIngredientLine('1 1/4 cups granulated sugar ((250g))');
+    expect(doubleParen).toMatchObject({
+      quantity: 1.25,
+      unit: 'cup',
+      name: 'granulated sugar',
+      notes: '250g',
+    });
+
+    const trailingParen = parseIngredientLine('3 large eggs (room temperature)');
+    expect(trailingParen).toMatchObject({
+      quantity: 3,
+      unit: null,
+      name: 'large eggs',
+      notes: 'room temperature',
+    });
+
+    const commaInsideParen = parseIngredientLine(
+      '1 cup unsalted butter (room temperature, softened)',
+    );
+    expect(commaInsideParen).toMatchObject({
+      quantity: 1,
+      unit: 'cup',
+      name: 'unsalted butter',
+      notes: 'room temperature, softened',
+    });
+  });
+});
+
+describe('splitParentheticalNotes', () => {
+  it('extracts single, trailing, nested, and double-wrapped parentheticals cleanly', () => {
+    expect(
+      splitParentheticalNotes('unsalted butter (room temperature (227g))', null),
+    ).toEqual({
+      name: 'unsalted butter',
+      notes: 'room temperature (227g)',
+    });
+
+    expect(splitParentheticalNotes('granulated sugar ((250g))', null)).toEqual({
+      name: 'granulated sugar',
+      notes: '250g',
+    });
+
+    expect(splitParentheticalNotes('large eggs (room temperature)', null)).toEqual({
+      name: 'large eggs',
+      notes: 'room temperature',
+    });
+
+    expect(
+      splitParentheticalNotes('unsalted butter (227g)', 'softened'),
+    ).toEqual({
+      name: 'unsalted butter',
+      notes: 'softened; 227g',
+    });
+
+    expect(splitParentheticalNotes('((optional garnish))', null)).toEqual({
+      name: 'optional garnish',
+      notes: null,
+    });
   });
 });
 

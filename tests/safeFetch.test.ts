@@ -17,6 +17,7 @@ vi.mock('node:dns/promises', () => ({
 import {
   BROWSER_USER_AGENT,
   DEFAULT_ACCEPT_LANGUAGE,
+  formatNetworkError,
   readBoundedBytes,
   readBoundedText,
   safeFetch,
@@ -262,6 +263,102 @@ describe('safeFetch', () => {
         process.env.FLARESOLVERR_URL = prevUrl;
       }
     }
+  });
+
+  it('unwraps nested err.cause in formatNetworkError instead of returning bare "fetch failed"', () => {
+    const econnreset = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+    });
+    const fetchFailed = new TypeError('fetch failed', { cause: econnreset });
+    expect(formatNetworkError(fetchFailed)).toBe('Network error: read ECONNRESET');
+
+    const timeoutCause = Object.assign(new Error('Connect Timeout Error'), {
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+    });
+    const timeoutErr = new TypeError('fetch failed', { cause: timeoutCause });
+    expect(formatNetworkError(timeoutErr)).toBe(
+      'Network error (UND_ERR_CONNECT_TIMEOUT): Connect Timeout Error',
+    );
+
+    expect(formatNetworkError(new TypeError('fetch failed'))).toBe(
+      'Network connection failed while fetching recipe',
+    );
+  });
+
+  it('retries once on transient TypeError: fetch failed and succeeds on the second attempt', async () => {
+    const cause = Object.assign(new Error('socket hang up'), {
+      code: 'ECONNRESET',
+    });
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause }))
+      .mockResolvedValueOnce(new Response('<html>Recovered</html>', { status: 200 }));
+
+    const { response } = await safeFetch('https://example.com/recipe', {
+      fetchFn: mockFetch,
+      networkRetryDelayMs: 0,
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('<html>Recovered</html>');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls through to Tier 2 impit (chrome) when Tier 1 throws persistent network errors', async () => {
+    const cause = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+    });
+    const primaryFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError('fetch failed', { cause }));
+    const impitFetch = vi.fn(
+      async (
+        _url: string,
+        _init?: RequestInit,
+        browser?: 'chrome' | 'firefox',
+      ) => {
+        expect(browser).toBe('chrome');
+        return new Response('<html>Impit Recovered</html>', { status: 200 });
+      },
+    );
+
+    const { response } = await safeFetch('https://example.com/recipe', {
+      fetchFn: primaryFetch,
+      impitFetchFn: impitFetch,
+      networkRetryDelayMs: 0,
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('<html>Impit Recovered</html>');
+    expect(primaryFetch).toHaveBeenCalledTimes(2);
+    expect(impitFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces unwrapped err.cause when all network retries fail and does not retry AbortError', async () => {
+    const cause = Object.assign(new Error('Connect Timeout Error'), {
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+    });
+    const failingFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError('fetch failed', { cause }));
+
+    await expect(
+      safeFetch('https://example.com/recipe', {
+        fetchFn: failingFetch,
+        networkRetryDelayMs: 0,
+      }),
+    ).rejects.toThrow(/UND_ERR_CONNECT_TIMEOUT/);
+    expect(failingFetch).toHaveBeenCalledTimes(2);
+
+    const abortErr = new DOMException('Aborted', 'AbortError');
+    const abortedFetch = vi.fn<typeof fetch>().mockRejectedValueOnce(abortErr);
+    await expect(
+      safeFetch('https://example.com/recipe', {
+        fetchFn: abortedFetch,
+        networkRetryDelayMs: 0,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortedFetch).toHaveBeenCalledTimes(1);
   });
 });
 

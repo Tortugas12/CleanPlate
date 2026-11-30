@@ -5,7 +5,11 @@ import {
   type Ingredient,
   type RecipeStep,
 } from '@/domain/types';
-import { guessAisle, type ExtractedRecipeDraft } from '@/domain/jsonld';
+import {
+  guessAisle,
+  splitParentheticalNotes,
+  type ExtractedRecipeDraft,
+} from '@/domain/jsonld';
 
 export const DEFAULT_OLLAMA_MODEL = 'qwen2.5:3b';
 export const DEFAULT_OLLAMA_KEEP_ALIVE = -1;
@@ -112,6 +116,7 @@ export function computeDynamicNumCtx(
 const RECIPE_SYSTEM_PROMPT = `Extract a complete, accurate recipe JSON from the user's text. Ignore ads, sponsorships, personal anecdotes, and filler.
 Completeness rules:
 - Extract EVERY ingredient mentioned anywhere in the recipe, including oils, butter, salt, pepper, spices, seasonings, sauces, broths, marinades, and garnishes. Do not omit or merge distinct ingredients.
+- Put parenthetical prep, temperature, state, or weight remarks (e.g. "(room temperature)", "(250g)", "(diced)", "(softened)") into the ingredient's "notes" field rather than "name".
 - Extract EVERY preparation and cooking step in exact chronological order, preserving temperatures, pan sizes, timing cues, and visual doneness cues without summarizing, merging, or omitting details.
 Fields:
 - title: concise recipe title (string)
@@ -505,17 +510,24 @@ function toExtractedDraft(
   parsed: z.infer<typeof ollamaResponseSchema>,
   remoteImageUrl: string | null,
 ): ExtractedRecipeDraft {
-  const ingredients: Ingredient[] = parsed.ingredients.map((item, idx) => ({
-    id: `ing-${idx + 1}`,
-    quantity: item.quantity,
-    unit: item.unit && item.unit.length > 0 ? item.unit : null,
-    name: item.name,
-    notes: item.notes && item.notes.length > 0 ? item.notes : null,
-    aisle:
-      item.aisle && (AISLE_CATEGORIES as readonly string[]).includes(item.aisle)
-        ? item.aisle
-        : guessAisle(item.name),
-  }));
+  const ingredients: Ingredient[] = parsed.ingredients.map((item, idx) => {
+    const cleaned = splitParentheticalNotes(
+      item.name,
+      item.notes && item.notes.length > 0 ? item.notes : null,
+    );
+    const name = cleaned.name || item.name;
+    return {
+      id: `ing-${idx + 1}`,
+      quantity: item.quantity,
+      unit: item.unit && item.unit.length > 0 ? item.unit : null,
+      name,
+      notes: cleaned.notes,
+      aisle:
+        item.aisle && (AISLE_CATEGORIES as readonly string[]).includes(item.aisle)
+          ? item.aisle
+          : guessAisle(name),
+    };
+  });
 
   const steps: RecipeStep[] = parsed.steps.map((text, idx) => ({
     id: `step-${idx + 1}`,

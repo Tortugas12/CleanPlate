@@ -10,6 +10,7 @@ const IMPERSONATE_RETRY_STATUSES = new Set([401, 402, 403, 429, 503]);
 const FIREFOX_FALLBACK_STATUSES = new Set([402, 403]);
 const FLARESOLVERR_RETRY_STATUSES = new Set([402, 403, 503]);
 const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_NETWORK_RETRY_DELAY_MS = 500;
 const FLARESOLVERR_MAX_TIMEOUT_MS = 30_000;
 const FLARESOLVERR_HTTP_TIMEOUT_MS = 35_000;
 
@@ -20,6 +21,101 @@ export class SafeFetchUrlError extends Error {
     super(message);
     this.name = 'SafeFetchUrlError';
   }
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'AbortError' || err.name === 'TimeoutError';
+}
+
+function extractCauseDetail(err: unknown): { code?: string; message?: string } {
+  let current: unknown = err;
+  let code: string | undefined;
+  let message: string | undefined;
+
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const rec = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (typeof rec.code === 'string' && rec.code.trim()) {
+      code = rec.code.trim();
+    }
+    if (
+      typeof rec.message === 'string' &&
+      rec.message.trim() &&
+      rec.message.trim().toLowerCase() !== 'fetch failed'
+    ) {
+      message = rec.message.trim();
+    }
+    if (!rec.cause) break;
+    current = rec.cause;
+  }
+
+  return { code, message };
+}
+
+/**
+ * Unwraps nested `err.cause` (`code` / `message`) so transient undici/socket/DNS
+ * failures never surface to callers or the UI as an opaque `"fetch failed"` string.
+ */
+export function formatNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return typeof err === 'string' && err.trim()
+      ? err.trim()
+      : 'Network request failed';
+  }
+
+  const baseMsg = err.message.trim();
+  const { code, message: causeMsg } = extractCauseDetail(err.cause ?? err);
+
+  if (baseMsg.toLowerCase() === 'fetch failed' || !baseMsg) {
+    if (code && causeMsg) {
+      return causeMsg.includes(code)
+        ? `Network error: ${causeMsg}`
+        : `Network error (${code}): ${causeMsg}`;
+    }
+    if (code) {
+      return `Network error (${code}): connection failed`;
+    }
+    if (causeMsg) {
+      return `Network error: ${causeMsg}`;
+    }
+    return 'Network connection failed while fetching recipe';
+  }
+
+  if (code && !baseMsg.includes(code)) {
+    return `${baseMsg} (${code})`;
+  }
+  return baseMsg;
+}
+
+async function waitWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('Aborted', 'AbortError');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException('Aborted', 'AbortError'),
+      );
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface SafeFetchOptions {
@@ -35,6 +131,8 @@ export interface SafeFetchOptions {
   impersonate?: boolean;
   /** Allow optional Tier 3 FlareSolverr fallback for HTML pages when FLARESOLVERR_URL is configured. */
   allowFlareSolverr?: boolean;
+  /** Backoff delay (ms) before retrying a transient Tier 1 network error. Defaults to 500ms. */
+  networkRetryDelayMs?: number;
   /** Optional override for impit fetch transport (primarily for unit tests). */
   impitFetchFn?: (
     url: string,
@@ -243,6 +341,7 @@ export async function safeFetch(
     skipInitialValidation = false,
     impersonate = false,
     allowFlareSolverr = false,
+    networkRetryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS,
     impitFetchFn,
     flareSolverrFetchFn = fetch,
   } = options;
@@ -302,17 +401,76 @@ export async function safeFetch(
     });
   };
 
-  while (true) {
-    let response = await executeTransport(
-      currentUrl.toString(),
-      canUseImpersonation ? activeImpitBrowser : null,
-    );
+  const executeWithNetworkResilience = async (
+    urlStr: string,
+  ): Promise<Response> => {
+    const requestedBrowser = canUseImpersonation ? activeImpitBrowser : null;
 
-    // If impit was requested upfront but unavailable, fall back to standard fetch
-    if (!response) {
+    const attemptPrimary = async (): Promise<Response> => {
+      const res = await executeTransport(urlStr, requestedBrowser);
+      if (res) return res;
       activeImpitBrowser = null;
-      response = (await executeTransport(currentUrl.toString(), null))!;
+      const fallback = await executeTransport(urlStr, null);
+      if (!fallback) {
+        throw new Error('HTTP transport unavailable');
+      }
+      return fallback;
+    };
+
+    try {
+      return await attemptPrimary();
+    } catch (firstErr) {
+      if (
+        isAbortLikeError(firstErr) ||
+        combinedSignal?.aborted ||
+        firstErr instanceof SafeFetchUrlError
+      ) {
+        throw firstErr;
+      }
+
+      console.warn(
+        `[safeFetch] Tier 1 network error for ${currentUrl.hostname}: ${formatNetworkError(firstErr)}; retrying once…`,
+      );
+
+      await waitWithSignal(networkRetryDelayMs, combinedSignal);
+
+      try {
+        return await attemptPrimary();
+      } catch (secondErr) {
+        if (
+          isAbortLikeError(secondErr) ||
+          combinedSignal?.aborted ||
+          secondErr instanceof SafeFetchUrlError
+        ) {
+          throw secondErr;
+        }
+
+        // Fall through to Tier 2 impit (Chrome) when standard fetch failed twice
+        if (activeImpitBrowser === null && canUseImpersonation) {
+          try {
+            const impitRes = await executeTransport(urlStr, 'chrome');
+            if (impitRes) {
+              activeImpitBrowser = 'chrome';
+              return impitRes;
+            }
+          } catch (impitErr) {
+            if (isAbortLikeError(impitErr) || combinedSignal?.aborted) {
+              throw impitErr;
+            }
+            console.warn(
+              `[safeFetch] Tier 2 impit (chrome) network fallback failed for ${currentUrl.hostname}: ${formatNetworkError(impitErr)}`,
+            );
+            throw new Error(formatNetworkError(impitErr), { cause: impitErr });
+          }
+        }
+
+        throw new Error(formatNetworkError(secondErr), { cause: secondErr });
+      }
     }
+  };
+
+  while (true) {
+    let response = await executeWithNetworkResilience(currentUrl.toString());
 
     // Tier 2a: Automatically fall back to impit Chrome TLS impersonation on bot-block status codes
     if (

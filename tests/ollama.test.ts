@@ -8,6 +8,7 @@ import {
   DEFAULT_OLLAMA_NUM_PREDICT,
   DEFAULT_OLLAMA_STALL_TIMEOUT_MS,
   DEFAULT_OLLAMA_TIMEOUT_MS,
+  extractRecipeWithOllama,
   getOllamaKeepAlive,
   getOllamaMaxInputChars,
   getOllamaModel,
@@ -253,5 +254,68 @@ describe('callOllamaChatDetailed', () => {
     await expect(
       callOllamaChatDetailed([{ role: 'user', content: 'hello' }], {}, 30_000),
     ).rejects.toThrow(/timed out after 30s.*qwen2\.5:3b.*OLLAMA_TIMEOUT_MS/i);
+  });
+});
+
+describe('extractRecipeWithOllama', () => {
+  it('deterministically moves nested and double parentheticals out of ingredient names into notes', async () => {
+    const recipePayload = {
+      title: 'Vanilla Pound Cake',
+      servings: 8,
+      prepMinutes: 15,
+      cookMinutes: 55,
+      ingredients: [
+        {
+          quantity: 1,
+          unit: 'cup',
+          name: 'unsalted butter (room temperature (227g))',
+          notes: null,
+          aisle: 'Dairy & Eggs',
+        },
+        {
+          quantity: 1.25,
+          unit: 'cup',
+          name: 'granulated sugar ((250g))',
+          notes: null,
+          aisle: 'Pantry & Dry Goods',
+        },
+        {
+          quantity: 3,
+          unit: null,
+          name: 'large eggs (room temperature)',
+          notes: 'lightly beaten',
+          aisle: 'Dairy & Eggs',
+        },
+      ],
+      steps: ['Cream butter and sugar, beat in eggs, and bake at 350F.'],
+      tags: ['cake'],
+      mealCategory: 'dessert',
+      notes: null,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createNdjsonResponse([
+        { message: { content: JSON.stringify(recipePayload) }, done: false },
+        { message: { content: '' }, done: true, eval_count: 80 },
+      ]),
+    );
+
+    const draft = await extractRecipeWithOllama(
+      'Vanilla Pound Cake: 1 cup unsalted butter, 1.25 cups sugar, 3 eggs. Bake at 350F.',
+    );
+
+    expect(draft.mealCategory).toBe('dessert');
+    expect(draft.ingredients[0]).toMatchObject({
+      name: 'unsalted butter',
+      notes: 'room temperature (227g)',
+    });
+    expect(draft.ingredients[1]).toMatchObject({
+      name: 'granulated sugar',
+      notes: '250g',
+    });
+    expect(draft.ingredients[2]).toMatchObject({
+      name: 'large eggs',
+      notes: 'lightly beaten; room temperature',
+    });
   });
 });

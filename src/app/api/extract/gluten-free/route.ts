@@ -31,8 +31,16 @@ export async function POST(request: Request) {
       );
     }
 
-    const { recipeId, async: asyncFlag, title, ingredients, steps, changes } =
-      parsed.data;
+    const {
+      recipeId,
+      async: asyncFlag,
+      title,
+      prepMinutes,
+      cookMinutes,
+      ingredients,
+      steps,
+      changes,
+    } = parsed.data;
 
     if (modeParam === 'queue' || asyncFlag === true) {
       const job = await enqueueExtractionJob({
@@ -44,6 +52,8 @@ export async function POST(request: Request) {
           glutenFree: {
             recipeId: recipeId ?? null,
             title,
+            prepMinutes: prepMinutes ?? null,
+            cookMinutes: cookMinutes ?? null,
             ingredients,
             steps,
             changes,
@@ -55,6 +65,8 @@ export async function POST(request: Request) {
 
     const result = await refineGlutenFreeSteps({
       title,
+      prepMinutes: prepMinutes ?? null,
+      cookMinutes: cookMinutes ?? null,
       ingredients,
       steps,
       changes,
@@ -62,6 +74,14 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       steps: result.steps,
+      ...(result.ingredients ? { ingredients: result.ingredients } : {}),
+      ...(result.prepMinutes !== undefined
+        ? { prepMinutes: result.prepMinutes }
+        : {}),
+      ...(result.cookMinutes !== undefined
+        ? { cookMinutes: result.cookMinutes }
+        : {}),
+      adjustments: result.adjustments,
       ...(result.notes ? { notes: result.notes } : {}),
     });
   } catch (err) {

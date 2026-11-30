@@ -59,14 +59,25 @@ interface RecipeFormProps {
 interface GlutenFreeSnapshot {
   ingredients: Ingredient[];
   steps: RecipeStep[];
+  prepMinutes: string;
+  cookMinutes: string;
   tagsText: string;
   notes: string;
 }
 
 interface GlutenFreeSummaryState {
   changes: GlutenFreeChange[];
+  adjustments: string[];
   alreadyGlutenFree: boolean;
   aiRefined: boolean;
+}
+
+interface GfProgressState {
+  percent: number;
+  stage: string;
+  tokensGenerated: number;
+  model: string | null;
+  message: string;
 }
 
 interface GfJobDetailResponse {
@@ -75,6 +86,17 @@ interface GfJobDetailResponse {
     status?: string;
     sourceType?: string;
     steps?: string[];
+    ingredients?: Array<{
+      id?: string;
+      quantity: number | null;
+      unit: string | null;
+      name: string;
+      notes: string | null;
+      aisle?: string;
+    }>;
+    prepMinutes?: number | null;
+    cookMinutes?: number | null;
+    adjustments?: string[];
     notes?: string | null;
   } | null;
 }
@@ -154,7 +176,13 @@ export function RecipeForm({
   const [gfSummary, setGfSummary] = useState<GlutenFreeSummaryState | null>(null);
   const [gfRefining, setGfRefining] = useState(false);
   const [gfJobId, setGfJobId] = useState<string | null>(null);
-  const [gfJobMessage, setGfJobMessage] = useState<string | null>(null);
+  const [gfProgress, setGfProgress] = useState<GfProgressState>({
+    percent: 5,
+    stage: 'queued',
+    tokensGenerated: 0,
+    model: null,
+    message: 'Queueing gluten-free AI refinement…',
+  });
   const [gfAiNotice, setGfAiNotice] = useState<string | null>(null);
 
   const gfStorageKey = recipeId ? `cp:gfJob:${recipeId}` : 'cp:gfJob:draft';
@@ -210,7 +238,6 @@ export function RecipeForm({
           window.sessionStorage.removeItem(gfStorageKey);
           setGfJobId(null);
           setGfRefining(false);
-          setGfJobMessage(null);
           return;
         }
         if (!res.ok) return;
@@ -219,14 +246,19 @@ export function RecipeForm({
         if (!job) return;
 
         if (job.status === 'queued' || job.status === 'running') {
-          setGfJobMessage(job.message || 'Refining gluten-free steps…');
+          setGfProgress({
+            percent: Math.max(5, Math.min(99, job.percent || 5)),
+            stage: job.stage || job.status,
+            tokensGenerated: job.tokensGenerated ?? 0,
+            model: job.model ?? null,
+            message: job.message || 'Refining gluten-free ratios, times & steps…',
+          });
           return;
         }
 
         window.sessionStorage.removeItem(gfStorageKey);
         setGfJobId(null);
         setGfRefining(false);
-        setGfJobMessage(null);
 
         if (
           job.status === 'completed' &&
@@ -241,6 +273,40 @@ export function RecipeForm({
               text,
             })),
           );
+
+          if (
+            Array.isArray(data.result.ingredients) &&
+            data.result.ingredients.length > 0
+          ) {
+            const refinedIngredients = data.result.ingredients;
+            setIngredients((prev) =>
+              refinedIngredients.map((item, idx) => ({
+                id: item.id || prev[idx]?.id || `ing-${idx + 1}`,
+                quantity: item.quantity,
+                unit: item.unit,
+                name: item.name,
+                notes: item.notes,
+                aisle: item.aisle || prev[idx]?.aisle || 'Other',
+              })),
+            );
+          }
+
+          if (
+            typeof data.result.prepMinutes === 'number' &&
+            Number.isFinite(data.result.prepMinutes) &&
+            data.result.prepMinutes >= 0
+          ) {
+            setPrepMinutes(String(Math.round(data.result.prepMinutes)));
+          }
+
+          if (
+            typeof data.result.cookMinutes === 'number' &&
+            Number.isFinite(data.result.cookMinutes) &&
+            data.result.cookMinutes >= 0
+          ) {
+            setCookMinutes(String(Math.round(data.result.cookMinutes)));
+          }
+
           if (data.result.notes) {
             const gfNote = data.result.notes.trim();
             if (gfNote) {
@@ -252,19 +318,31 @@ export function RecipeForm({
               });
             }
           }
+
+          const adjustments = Array.isArray(data.result.adjustments)
+            ? data.result.adjustments.filter(Boolean)
+            : [];
+
           setGfSummary((prev) =>
             prev
-              ? { ...prev, aiRefined: true }
-              : { changes: [], alreadyGlutenFree: false, aiRefined: true },
+              ? { ...prev, adjustments, aiRefined: true }
+              : {
+                  changes: [],
+                  adjustments,
+                  alreadyGlutenFree: false,
+                  aiRefined: true,
+                },
           );
-          setGfAiNotice('Gluten-free steps refined by local AI and applied below.');
+          setGfAiNotice(
+            'Gluten-free ratios, timings, and steps refined by local AI and applied below.',
+          );
           void fetch(`/api/extract/jobs/${jobId}`, { method: 'DELETE' }).catch(
             () => undefined,
           );
         } else if (job.status === 'failed' || job.status === 'cancelled') {
           setGfAiNotice(
             job.error ||
-              'Local AI step refinement did not complete — your instant gluten-free swaps are still applied.',
+              'Local AI refinement did not complete — your instant gluten-free swaps are still applied.',
           );
         }
       } catch {
@@ -289,7 +367,7 @@ export function RecipeForm({
       if (document.visibilityState === 'visible') {
         void checkGfJobStatus(gfJobId);
       }
-    }, 2500);
+    }, 2000);
     return () => {
       window.clearTimeout(initTimer);
       window.clearInterval(interval);
@@ -346,6 +424,8 @@ export function RecipeForm({
     const snapshot: GlutenFreeSnapshot = {
       ingredients: ingredients.map((ing) => ({ ...ing })),
       steps: steps.map((step) => ({ ...step })),
+      prepMinutes,
+      cookMinutes,
       tagsText,
       notes,
     };
@@ -367,6 +447,7 @@ export function RecipeForm({
 
     setGfSummary({
       changes: converted.changes,
+      adjustments: [],
       alreadyGlutenFree: converted.alreadyGlutenFree,
       aiRefined: false,
     });
@@ -376,6 +457,8 @@ export function RecipeForm({
     if (!gfSnapshot) return;
     setIngredients(gfSnapshot.ingredients);
     setSteps(gfSnapshot.steps);
+    setPrepMinutes(gfSnapshot.prepMinutes);
+    setCookMinutes(gfSnapshot.cookMinutes);
     setTagsText(gfSnapshot.tagsText);
     setNotes(gfSnapshot.notes);
     setGfSnapshot(null);
@@ -389,10 +472,12 @@ export function RecipeForm({
     const validIngredients = ingredients
       .filter((i) => i.name.trim().length > 0)
       .map((i) => ({
+        id: i.id,
         quantity: i.quantity,
         unit: i.unit,
         name: i.name.trim(),
         notes: i.notes,
+        aisle: i.aisle,
       }));
 
     if (validSteps.length === 0 || validIngredients.length === 0) {
@@ -400,9 +485,18 @@ export function RecipeForm({
       return;
     }
 
+    const parsedPrep = prepMinutes.trim() ? Number(prepMinutes) : null;
+    const parsedCook = cookMinutes.trim() ? Number(cookMinutes) : null;
+
     setGfRefining(true);
     setGfAiNotice(null);
-    setGfJobMessage('Queueing gluten-free step refinement…');
+    setGfProgress({
+      percent: 5,
+      stage: 'queued',
+      tokensGenerated: 0,
+      model: null,
+      message: 'Queueing gluten-free AI refinement…',
+    });
 
     try {
       const res = await fetch('/api/extract/gluten-free?mode=queue', {
@@ -411,6 +505,14 @@ export function RecipeForm({
         body: JSON.stringify({
           recipeId: recipeId ?? null,
           title: title.trim() || 'Untitled Recipe',
+          prepMinutes:
+            parsedPrep !== null && Number.isFinite(parsedPrep) && parsedPrep >= 0
+              ? Math.round(parsedPrep)
+              : null,
+          cookMinutes:
+            parsedCook !== null && Number.isFinite(parsedCook) && parsedCook >= 0
+              ? Math.round(parsedCook)
+              : null,
           ingredients: validIngredients,
           steps: validSteps,
           changes: gfSummary.changes,
@@ -419,8 +521,7 @@ export function RecipeForm({
 
       if (res.status === 401) {
         setGfRefining(false);
-        setGfJobMessage(null);
-        setGfAiNotice('Please sign in again to use local AI step refinement.');
+        setGfAiNotice('Please sign in again to use local AI refinement.');
         return;
       }
 
@@ -431,7 +532,6 @@ export function RecipeForm({
 
       if (!res.ok || !data.job) {
         setGfRefining(false);
-        setGfJobMessage(null);
         setGfAiNotice(
           data.error ||
             'Local AI is unavailable right now — your instant gluten-free swaps are still applied.',
@@ -441,10 +541,15 @@ export function RecipeForm({
 
       window.sessionStorage.setItem(gfStorageKey, data.job.id);
       setGfJobId(data.job.id);
-      setGfJobMessage(data.job.message || 'Queued for local AI refinement…');
+      setGfProgress({
+        percent: Math.max(5, data.job.percent || 5),
+        stage: data.job.stage || 'queued',
+        tokensGenerated: data.job.tokensGenerated ?? 0,
+        model: data.job.model ?? null,
+        message: data.job.message || 'Queued for local AI refinement…',
+      });
     } catch {
       setGfRefining(false);
-      setGfJobMessage(null);
       setGfAiNotice(
         'Could not reach local AI — your instant gluten-free swaps are still applied.',
       );
@@ -601,7 +706,7 @@ export function RecipeForm({
                   <p className="text-sm font-bold cp-ink">
                     Applied {gfSummary.changes.length} gluten-free{' '}
                     {gfSummary.changes.length === 1 ? 'swap' : 'swaps'}
-                    {gfSummary.aiRefined ? ' · Steps AI-refined' : ''}
+                    {gfSummary.aiRefined ? ' · AI-refined' : ''}
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -613,12 +718,12 @@ export function RecipeForm({
                       {gfRefining ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          Refining Steps…
+                          Refining…
                         </>
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4 cp-accent-text" />
-                          AI Refine Steps
+                          Refine with AI
                         </>
                       )}
                     </Button>
@@ -636,16 +741,31 @@ export function RecipeForm({
                   </div>
                 </div>
 
-                <ul className="space-y-1 text-xs sm:text-sm cp-ink">
-                  {gfSummary.changes.map((change, idx) => (
-                    <li key={`${change.original}-${idx}`}>
-                      <span className="line-through cp-ink-muted">
-                        {change.original}
-                      </span>{' '}
-                      → <span className="font-semibold">{change.replacement}</span>
-                    </li>
-                  ))}
-                </ul>
+                {gfSummary.changes.length > 0 ? (
+                  <ul className="space-y-1 text-xs sm:text-sm cp-ink">
+                    {gfSummary.changes.map((change, idx) => (
+                      <li key={`${change.original}-${idx}`}>
+                        <span className="line-through cp-ink-muted">
+                          {change.original}
+                        </span>{' '}
+                        → <span className="font-semibold">{change.replacement}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                {gfSummary.adjustments.length > 0 ? (
+                  <div className="pt-2 border-t cp-border space-y-1.5">
+                    <p className="text-xs font-bold uppercase tracking-wide cp-ink-muted">
+                      AI Ratio, Temperature &amp; Timing Adjustments
+                    </p>
+                    <ul className="list-disc pl-4 space-y-1 text-xs sm:text-sm cp-ink">
+                      {gfSummary.adjustments.map((adj, idx) => (
+                        <li key={`${adj}-${idx}`}>{adj}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </>
             )}
 
@@ -653,15 +773,38 @@ export function RecipeForm({
               <div
                 role="status"
                 aria-live="polite"
-                className="flex items-start gap-2 text-xs sm:text-sm font-medium cp-ink cp-surface rounded-xl px-3 py-2 border cp-border"
+                className="space-y-2 cp-surface rounded-xl px-3.5 py-3 border cp-border"
               >
-                <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0 mt-0.5" />
-                <div>
-                  <p>{gfJobMessage || 'Refining gluten-free steps in the background…'}</p>
-                  <p className="text-xs cp-ink-muted font-normal">
-                    Runs on the server — you can safely switch tabs or lock your
-                    phone while Ollama finishes.
-                  </p>
+                <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-semibold cp-ink">
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
+                    <span className="truncate">{gfProgress.message}</span>
+                  </span>
+                  <span className="tabular-nums cp-accent-text shrink-0">
+                    {gfProgress.percent}%
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label="Gluten-free AI refinement progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={gfProgress.percent}
+                  className="w-full h-2 rounded-full cp-surface-muted overflow-hidden border cp-border"
+                >
+                  <div
+                    className="h-full rounded-full bg-[#D95D39] transition-all duration-300 ease-out"
+                    style={{ width: `${Math.max(5, Math.min(100, gfProgress.percent))}%` }}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs cp-ink-muted">
+                  <span>Running on server — safe to leave this page</span>
+                  {gfProgress.tokensGenerated > 0 ? (
+                    <span className="tabular-nums">
+                      {gfProgress.tokensGenerated} tokens
+                      {gfProgress.model ? ` · ${gfProgress.model}` : ''}
+                    </span>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -681,14 +824,38 @@ export function RecipeForm({
           <div
             role="status"
             aria-live="polite"
-            className="flex items-start gap-2 text-xs sm:text-sm font-medium cp-ink cp-surface-muted rounded-xl px-3 py-2.5 border cp-border"
+            className="space-y-2 cp-surface-muted rounded-xl px-3.5 py-3 border cp-border"
           >
-            <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0 mt-0.5" />
-            <div>
-              <p>{gfJobMessage || 'Refining gluten-free steps in the background…'}</p>
-              <p className="text-xs cp-ink-muted font-normal">
-                Runs on the server — you can safely switch tabs or lock your phone.
-              </p>
+            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-semibold cp-ink">
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0" />
+                <span className="truncate">{gfProgress.message}</span>
+              </span>
+              <span className="tabular-nums cp-accent-text shrink-0">
+                {gfProgress.percent}%
+              </span>
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Gluten-free AI refinement progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={gfProgress.percent}
+              className="w-full h-2 rounded-full cp-surface overflow-hidden border cp-border"
+            >
+              <div
+                className="h-full rounded-full bg-[#D95D39] transition-all duration-300 ease-out"
+                style={{ width: `${Math.max(5, Math.min(100, gfProgress.percent))}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs cp-ink-muted">
+              <span>Running on server — safe to leave this page</span>
+              {gfProgress.tokensGenerated > 0 ? (
+                <span className="tabular-nums">
+                  {gfProgress.tokensGenerated} tokens
+                  {gfProgress.model ? ` · ${gfProgress.model}` : ''}
+                </span>
+              ) : null}
             </div>
           </div>
         ) : null}

@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { convertRecipeToGlutenFree } from '@/domain/glutenFree';
+import { refineGlutenFreeSteps } from '@/server/extract/glutenFreeRefine';
 import type { Ingredient, RecipeStep } from '@/domain/types';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function makeIngredient(
   id: string,
@@ -170,5 +175,120 @@ describe('convertRecipeToGlutenFree', () => {
     expect(result.steps[1]?.text).toBe(
       'Gluten-free bread flour blend gives structure to the dough.',
     );
+  });
+});
+
+describe('refineGlutenFreeSteps', () => {
+  it('returns ratio/quantity adjustments, prep/cook time tweaks, adjustments list, and strips parentheticals from ingredient names', async () => {
+    const encoder = new TextEncoder();
+    const payload = {
+      steps: [
+        'Whisk 1:1 gluten-free baking flour with buttermilk and let batter rest 15 minutes.',
+        'Bake at 325°F for 38 minutes until a toothpick comes out clean.',
+      ],
+      ingredients: [
+        {
+          id: 'ing-1',
+          quantity: 2,
+          unit: 'cup',
+          name: '1:1 gluten-free baking flour ((250g))',
+          notes: null,
+        },
+        {
+          quantity: 1.25,
+          unit: 'cup',
+          name: 'buttermilk (room temperature)',
+          notes: 'increased by 1/4 cup',
+        },
+      ],
+      prepMinutes: 25,
+      cookMinutes: 38,
+      adjustments: [
+        'Increased buttermilk by 1/4 cup to hydrate gluten-free flour',
+        'Added 15-minute batter rest before baking (+15m prep)',
+        'Lowered oven temperature to 325°F and extended bake to 38 minutes',
+      ],
+      notes: 'Let cool completely in the pan so the gluten-free crumb sets.',
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `${JSON.stringify({ message: { content: JSON.stringify(payload) }, done: false })}\n`,
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(`${JSON.stringify({ message: { content: '' }, done: true, eval_count: 90 })}\n`),
+        );
+        controller.close();
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/x-ndjson' },
+      }),
+    );
+
+    let validatingCalled = false;
+    const refined = await refineGlutenFreeSteps(
+      {
+        title: 'Vanilla Cake',
+        prepMinutes: 10,
+        cookMinutes: 30,
+        ingredients: [
+          {
+            id: 'ing-1',
+            quantity: 2,
+            unit: 'cup',
+            name: '1:1 gluten-free baking flour',
+            notes: null,
+            aisle: 'Pantry & Dry Goods',
+          },
+          {
+            id: 'ing-2',
+            quantity: 1,
+            unit: 'cup',
+            name: 'buttermilk',
+            notes: null,
+            aisle: 'Dairy & Eggs',
+          },
+        ],
+        steps: ['Mix batter.', 'Bake at 350°F for 30 minutes.'],
+        changes: [
+          {
+            original: 'all-purpose flour',
+            replacement: '1:1 gluten-free baking flour',
+          },
+        ],
+      },
+      {
+        onValidating: () => {
+          validatingCalled = true;
+        },
+      },
+    );
+
+    expect(validatingCalled).toBe(true);
+    expect(refined.prepMinutes).toBe(25);
+    expect(refined.cookMinutes).toBe(38);
+    expect(refined.adjustments).toHaveLength(3);
+    expect(refined.ingredients).toHaveLength(2);
+    expect(refined.ingredients?.[0]).toMatchObject({
+      id: 'ing-1',
+      name: '1:1 gluten-free baking flour',
+      notes: '250g',
+      aisle: 'Pantry & Dry Goods',
+    });
+    expect(refined.ingredients?.[1]).toMatchObject({
+      id: 'ing-2',
+      quantity: 1.25,
+      name: 'buttermilk',
+      notes: 'increased by 1/4 cup; room temperature',
+      aisle: 'Dairy & Eggs',
+    });
+    expect(refined.notes).toContain('gluten-free crumb');
   });
 });
