@@ -1,6 +1,11 @@
 import { EventEmitter } from 'node:events';
 
-export type SyncTopic = 'recipes' | 'pantry' | 'meal-plan' | 'groceries';
+export type SyncTopic =
+  | 'recipes'
+  | 'pantry'
+  | 'meal-plan'
+  | 'groceries'
+  | 'extract_job_updated';
 
 export interface HouseholdSyncEvent {
   householdId: string;

@@ -149,6 +149,12 @@ CleanPlate bundles **`whisper.cpp` (`whisper-cli`) + `ffmpeg`** directly inside 
 
 If YouTube, TikTok, or Instagram rate-limits `yt-dlp` from your server IP, export a Netscape-format `cookies.txt` file and place it at `/mnt/user/appdata/cleanplate/cookies.txt` (mounted to `/data/cookies.txt` inside the container). CleanPlate automatically passes `--cookies /data/cookies.txt` whenever that file is present.
 
+### 8. Background Import Queue & Built-In PWA Push Notifications
+
+- **Persistent Background Queue (`extraction_jobs`):** Submitting any recipe URL, TikTok/YouTube/Instagram link, raw text, or media upload on `/import` queues a background job in MariaDB (`202 Accepted`) and clears the input immediately so you can queue multiple links back-to-back, switch tabs, or lock your phone without dropping long transcriptions. Jobs run sequentially (1 at a time) so Ollama and `whisper.cpp` never contend for CPU/iGPU resources.
+- **Built-In Web Push Notifications (Zero Extra Containers):** CleanPlate automatically generates VAPID keys once on first use and persists them to `/data/vapid.json` (`/mnt/user/appdata/cleanplate/vapid.json` on Unraid) so subscriptions survive container restarts and updates. Enable notifications from `/import` or **Settings → Notifications** over HTTPS (such as Tailscale HTTPS) to get lock-screen alerts when recipes finish—tapping a notification opens `/import?job=<id>` directly into Review & Save.
+- **iPhone / iPad Note:** iOS Safari requires installing CleanPlate as a PWA (**Share → Add to Home Screen**) and launching it from your Home Screen before Web Push notifications can be enabled.
+
 ---
 
 ## Connecting via Tailscale for HTTPS (Unraid)

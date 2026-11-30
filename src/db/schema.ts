@@ -4,6 +4,7 @@ import {
   decimal,
   int,
   json,
+  longtext,
   mysqlEnum,
   mysqlTable,
   text,
@@ -133,3 +134,60 @@ export const groceryItems = mysqlTable(
   },
   (table) => [index('grocery_household_idx').on(table.householdId)],
 );
+
+export const extractionJobs = mysqlTable(
+  'extraction_jobs',
+  {
+    id: char('id', { length: 36 }).primaryKey(),
+    householdId: char('household_id', { length: 36 })
+      .notNull()
+      .references(() => households.id, { onDelete: 'cascade' }),
+    userId: char('user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    sourceType: varchar('source_type', { length: 24 }).notNull(),
+    sourceLabel: varchar('source_label', { length: 500 }).notNull(),
+    payloadJson: longtext('payload_json').notNull(),
+    status: varchar('status', { length: 24 }).default('queued').notNull(),
+    stage: varchar('stage', { length: 32 }).default('queued').notNull(),
+    percent: int('percent').default(0).notNull(),
+    message: varchar('message', { length: 500 }).default('Queued...').notNull(),
+    tokensGenerated: int('tokens_generated').default(0).notNull(),
+    model: varchar('model', { length: 120 }),
+    resultJson: longtext('result_json'),
+    error: text('error'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    startedAt: timestamp('started_at'),
+    completedAt: timestamp('completed_at'),
+    updatedAt: timestamp('updated_at').defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index('extraction_jobs_household_idx').on(table.householdId),
+    index('extraction_jobs_status_idx').on(table.status),
+    index('extraction_jobs_created_idx').on(table.createdAt),
+  ],
+);
+
+export const pushSubscriptions = mysqlTable(
+  'push_subscriptions',
+  {
+    id: char('id', { length: 36 }).primaryKey(),
+    householdId: char('household_id', { length: 36 })
+      .notNull()
+      .references(() => households.id, { onDelete: 'cascade' }),
+    userId: char('user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    endpoint: text('endpoint').notNull(),
+    endpointHash: varchar('endpoint_hash', { length: 64 }).notNull().unique(),
+    p256dh: varchar('p256dh', { length: 255 }).notNull(),
+    auth: varchar('auth', { length: 255 }).notNull(),
+    userAgent: varchar('user_agent', { length: 255 }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('push_subs_household_idx').on(table.householdId),
+    index('push_subs_user_idx').on(table.userId),
+  ],
+);
+

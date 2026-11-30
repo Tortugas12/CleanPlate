@@ -5,11 +5,16 @@ import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/server/auth';
 import {
+  enqueueExtractionJob,
+  getTmpUploadsDir,
+} from '@/server/extract/jobRunner';
+import {
   runUploadedMediaPipeline,
   type ExtractProgressEvent,
 } from '@/server/extract/pipeline';
 
 export const dynamic = 'force-dynamic';
+export const runtime = 'nodejs';
 export const maxDuration = 300;
 
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -67,9 +72,14 @@ function getValidatedMediaExtension(file: File): string | null {
 async function writeUploadedFileToTemp(
   file: File,
   ext: string,
+  targetPath?: string,
 ): Promise<string> {
-  const tmpPath = path.join(os.tmpdir(), `cp-upload-${crypto.randomUUID()}${ext}`);
-  const fileHandle = await fs.open(tmpPath, 'w');
+  const tmpPath =
+    targetPath ?? path.join(os.tmpdir(), `cp-upload-${crypto.randomUUID()}${ext}`);
+  if (targetPath) {
+    await fs.mkdir(path.dirname(tmpPath), { recursive: true });
+  }
+  const fileHandle = await fs.open(/*turbopackIgnore: true*/ tmpPath, 'w');
   let written = 0;
 
   try {
@@ -151,6 +161,57 @@ export async function POST(request: Request) {
   const rawNotes = formData.get('notes');
   const notes =
     typeof rawNotes === 'string' ? rawNotes.trim().slice(0, 10_000) : undefined;
+
+  const requestUrl = new URL(request.url);
+  const formMode = formData.get('mode');
+  const isQueueMode =
+    requestUrl.searchParams.get('mode') === 'queue' ||
+    (typeof formMode === 'string' && formMode === 'queue');
+
+  if (isQueueMode) {
+    const jobId = crypto.randomUUID();
+    const uploadPath = path.join(
+      /*turbopackIgnore: true*/ getTmpUploadsDir(),
+      `${jobId}${ext}`,
+    );
+    try {
+      await writeUploadedFileToTemp(fileField, ext, uploadPath);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'FILE_TOO_LARGE') {
+        return NextResponse.json(
+          { error: 'Uploaded file exceeds the 100 MB maximum size limit.' },
+          { status: 413 },
+        );
+      }
+      return NextResponse.json(
+        { error: 'Failed to store uploaded media file for transcription.' },
+        { status: 500 },
+      );
+    }
+
+    try {
+      const filename = fileField.name || `upload${ext}`;
+      const job = await enqueueExtractionJob({
+        id: jobId,
+        householdId: auth.user.householdId,
+        userId: auth.user.id,
+        sourceType: 'upload',
+        sourceLabel: filename.slice(0, 500),
+        payload: {
+          uploadPath,
+          filename,
+          ...(notes ? { notes } : {}),
+        },
+      });
+      return NextResponse.json({ job }, { status: 202 });
+    } catch {
+      await fs.unlink(uploadPath).catch(() => undefined);
+      return NextResponse.json(
+        { error: 'Failed to enqueue media upload for extraction.' },
+        { status: 500 },
+      );
+    }
+  }
 
   let tmpPath: string;
   try {

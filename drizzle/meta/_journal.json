@@ -8,6 +8,13 @@
       "when": 1795805416177,
       "tag": "0000_easy_gorgon",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1796045494868,
+      "tag": "0001_boring_luminals",
+      "breakpoints": true
     }
   ]
 }

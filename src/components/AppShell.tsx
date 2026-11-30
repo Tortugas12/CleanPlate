@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -14,6 +14,7 @@ import {
   UtensilsCrossed,
   WifiOff,
 } from 'lucide-react';
+import { useHouseholdSync } from '@/hooks/useHouseholdSync';
 
 const NAV_ITEMS = [
   { href: '/', label: 'Recipes', icon: BookOpen, mobile: true },
@@ -25,13 +26,47 @@ const NAV_ITEMS = [
   { href: '/settings', label: 'Settings', icon: Settings, mobile: false },
 ];
 
+interface QueueCounts {
+  ready: number;
+  active: number;
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [offline, setOffline] = useState(false);
+  const [queueCounts, setQueueCounts] = useState<QueueCounts>({
+    ready: 0,
+    active: 0,
+  });
 
   // Full-bleed routes that render their own distraction-free chrome
   const isBareRoute =
     pathname === '/login' || /^\/recipes\/[^/]+\/cook$/.test(pathname);
+
+  const refreshQueueCounts = useCallback(async () => {
+    if (isBareRoute) return;
+    try {
+      const res = await fetch('/api/extract/jobs', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        jobs?: Array<{ status: string }>;
+      };
+      const jobs = data.jobs ?? [];
+      let ready = 0;
+      let active = 0;
+      for (const job of jobs) {
+        if (job.status === 'completed') ready += 1;
+        else if (job.status === 'running' || job.status === 'queued') active += 1;
+      }
+      setQueueCounts({ ready, active });
+    } catch {
+      // ignore offline / transient errors
+    }
+  }, [isBareRoute]);
+
+  useHouseholdSync(['extract_job_updated'], () => {
+    void refreshQueueCounts();
+  });
 
   useEffect(() => {
     const updateOnline = () => setOffline(!navigator.onLine);
@@ -50,6 +85,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener('offline', updateOnline);
     };
   }, []);
+
+  useEffect(() => {
+    if (isBareRoute) return;
+
+    const timer = window.setTimeout(() => {
+      void refreshQueueCounts();
+    }, 0);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshQueueCounts();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isBareRoute, pathname, refreshQueueCounts]);
 
   if (isBareRoute) {
     return (
@@ -85,18 +140,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               item.href === '/'
                 ? pathname === '/' || pathname.startsWith('/recipes')
                 : pathname.startsWith(item.href);
+            const isImport = item.href === '/import';
             return (
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-3 px-3.5 min-h-[48px] rounded-xl text-base font-semibold transition-colors ${
+                className={`flex items-center justify-between gap-3 px-3.5 min-h-[48px] rounded-xl text-base font-semibold transition-colors ${
                   active
                     ? 'cp-accent-soft'
                     : 'cp-ink hover:bg-[var(--cp-surface-muted)]'
                 }`}
               >
-                <Icon className="w-5 h-5 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="w-5 h-5 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {isImport && queueCounts.ready > 0 ? (
+                  <span
+                    aria-label={`${queueCounts.ready} recipe${queueCounts.ready === 1 ? '' : 's'} ready to review`}
+                    className="min-w-[22px] h-[22px] px-1.5 rounded-full cp-accent-bg text-xs font-bold flex items-center justify-center tabular-nums shrink-0"
+                  >
+                    {queueCounts.ready}
+                  </span>
+                ) : isImport && queueCounts.active > 0 ? (
+                  <span
+                    aria-label={`${queueCounts.active} import${queueCounts.active === 1 ? '' : 's'} in progress`}
+                    className="w-2.5 h-2.5 rounded-full bg-[var(--cp-accent)] animate-pulse shrink-0"
+                  />
+                ) : null}
               </Link>
             );
           })}
@@ -119,9 +190,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Link
             href="/import"
             aria-label="Import recipe link"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl cp-accent-soft"
+            className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl cp-accent-soft"
           >
             <Link2 className="w-5 h-5" />
+            {queueCounts.ready > 0 ? (
+              <span
+                aria-label={`${queueCounts.ready} ready to review`}
+                className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full cp-accent-bg text-[10px] font-bold flex items-center justify-center tabular-nums shadow-sm"
+              >
+                {queueCounts.ready}
+              </span>
+            ) : queueCounts.active > 0 ? (
+              <span
+                aria-label={`${queueCounts.active} running`}
+                className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-[var(--cp-accent)] animate-pulse"
+              />
+            ) : null}
           </Link>
           <Link
             href="/settings"

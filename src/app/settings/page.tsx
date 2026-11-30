@@ -3,6 +3,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  Bell,
+  BellOff,
   Check,
   Copy,
   Cpu,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Button, Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
 import { usePreferences } from '@/hooks/usePreferences';
+import { usePushNotifications } from '@/hooks/usePushNotifications';
 import type { TextScale, ThemePreference, UnitSystem } from '@/domain/types';
 
 interface HouseholdInfo {
@@ -39,6 +42,7 @@ interface HealthInfo {
 export default function SettingsPage() {
   const router = useRouter();
   const { prefs, updatePreferences } = usePreferences();
+  const push = usePushNotifications();
   const [household, setHousehold] = useState<HouseholdInfo | null>(null);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -305,6 +309,71 @@ export default function SettingsPage() {
                 ))}
               </div>
             </div>
+          </Card>
+
+          {/* Push Notifications */}
+          <Card className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-lg font-bold cp-ink flex items-center gap-2">
+                  {push.subscribed ? (
+                    <Bell className="w-5 h-5 cp-accent-text" />
+                  ) : (
+                    <BellOff className="w-5 h-5 cp-ink-muted" />
+                  )}
+                  Notifications
+                </h2>
+                <p className="text-sm cp-ink-muted">
+                  Get lock-screen alerts when background recipe imports finish, even
+                  if your phone screen is off.
+                </p>
+              </div>
+              {push.supported && !push.needsIosHomeScreen ? (
+                <Button
+                  type="button"
+                  variant={push.subscribed ? 'secondary' : 'primary'}
+                  disabled={push.busy || push.permission === 'denied'}
+                  onClick={() =>
+                    void (push.subscribed ? push.disablePush() : push.enablePush())
+                  }
+                >
+                  {push.busy
+                    ? 'Updating…'
+                    : push.subscribed
+                      ? 'Disable Notifications'
+                      : 'Enable Notifications'}
+                </Button>
+              ) : null}
+            </div>
+
+            {push.needsIosHomeScreen ? (
+              <p className="text-sm cp-ink-muted p-3 rounded-xl cp-surface-muted border cp-border">
+                On iPhone or iPad, tap <strong>Share → Add to Home Screen</strong>{' '}
+                and open CleanPlate from your Home Screen to enable push
+                notifications.
+              </p>
+            ) : !push.supported ? (
+              <p className="text-sm cp-ink-muted">
+                Push notifications require HTTPS (such as Tailscale HTTPS) and a
+                supported browser.
+              </p>
+            ) : push.permission === 'denied' ? (
+              <p className="text-sm text-[#C62828] dark:text-[#ef5350] font-medium">
+                Notifications are blocked for this site. Re-enable them in your
+                browser&apos;s site settings.
+              </p>
+            ) : push.subscribed ? (
+              <p className="text-sm font-medium cp-ink-muted">
+                Enabled on this device — tapping a notification opens the recipe
+                directly for review.
+              </p>
+            ) : null}
+
+            {push.error ? (
+              <p className="text-sm text-[#C62828] dark:text-[#ef5350] font-medium">
+                {push.error}
+              </p>
+            ) : null}
           </Card>
 
           {/* Local Self-Hosted Services Status */}
