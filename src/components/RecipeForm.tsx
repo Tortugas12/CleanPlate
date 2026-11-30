@@ -1,9 +1,12 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
+  Folder,
+  FolderPlus,
   Loader2,
   Plus,
   RotateCcw,
@@ -17,12 +20,15 @@ import {
 } from '@/domain/glutenFree';
 import {
   AISLE_CATEGORIES,
+  type FolderRecord,
   type Ingredient,
   type RecipeInput,
   type RecipeStep,
   type SourceType,
 } from '@/domain/types';
 import { Button, Card, ErrorBanner } from '@/components/ui';
+import { useHouseholdSync } from '@/hooks/useHouseholdSync';
+import type { ExtractionJobSummary } from '@/server/extract/jobRunner';
 
 export interface RecipeFormInitialValues {
   title: string;
@@ -36,12 +42,15 @@ export interface RecipeFormInitialValues {
   ingredients: Ingredient[];
   steps: RecipeStep[];
   tags: string[];
+  folderIds?: string[];
   isFavorite: boolean;
   notes: string;
 }
 
 interface RecipeFormProps {
+  recipeId?: string;
   initialValues?: Partial<RecipeFormInitialValues>;
+  defaultFolderIds?: string[];
   submitLabel?: string;
   onSubmit: (payload: RecipeInput) => Promise<void>;
   onCancel?: () => void;
@@ -58,6 +67,16 @@ interface GlutenFreeSummaryState {
   changes: GlutenFreeChange[];
   alreadyGlutenFree: boolean;
   aiRefined: boolean;
+}
+
+interface GfJobDetailResponse {
+  job?: ExtractionJobSummary;
+  result?: {
+    status?: string;
+    sourceType?: string;
+    steps?: string[];
+    notes?: string | null;
+  } | null;
 }
 
 function makeEmptyIngredient(): Ingredient {
@@ -80,7 +99,9 @@ function makeEmptyStep(order: number): RecipeStep {
 }
 
 export function RecipeForm({
+  recipeId,
   initialValues,
+  defaultFolderIds,
   submitLabel = 'Save Recipe',
   onSubmit,
   onCancel,
@@ -115,13 +136,205 @@ export function RecipeForm({
       ? initialValues.steps
       : [makeEmptyStep(1)],
   );
+
+  // Folders state
+  const [folders, setFolders] = useState<FolderRecord[]>([]);
+  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>(
+    initialValues?.folderIds ?? defaultFolderIds ?? [],
+  );
+  const [showNewFolder, setShowNewFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [folderError, setFolderError] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [gfSnapshot, setGfSnapshot] = useState<GlutenFreeSnapshot | null>(null);
   const [gfSummary, setGfSummary] = useState<GlutenFreeSummaryState | null>(null);
   const [gfRefining, setGfRefining] = useState(false);
+  const [gfJobId, setGfJobId] = useState<string | null>(null);
+  const [gfJobMessage, setGfJobMessage] = useState<string | null>(null);
   const [gfAiNotice, setGfAiNotice] = useState<string | null>(null);
+
+  const gfStorageKey = recipeId ? `cp:gfJob:${recipeId}` : 'cp:gfJob:draft';
+
+  const loadFolders = useCallback(async () => {
+    try {
+      const res = await fetch('/api/folders', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { folders?: FolderRecord[] };
+      if (Array.isArray(data.folders)) {
+        setFolders(data.folders);
+      }
+    } catch {
+      // ignore offline folder load errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadFolders();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadFolders]);
+
+  useHouseholdSync(['folders'], () => {
+    void loadFolders();
+  });
+
+  // Restore any active GF refinement job from sessionStorage or URL ?gfJob=
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const urlParams = new URLSearchParams(window.location.search);
+    const fromUrl = urlParams.get('gfJob')?.trim();
+    const fromStorage = window.sessionStorage.getItem(gfStorageKey)?.trim();
+    const restored = fromUrl || fromStorage || null;
+    if (restored) {
+      const timer = window.setTimeout(() => {
+        setGfJobId(restored);
+        setGfRefining(true);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [gfStorageKey]);
+
+  const checkGfJobStatus = useCallback(
+    async (jobId: string) => {
+      try {
+        const res = await fetch(`/api/extract/jobs/${jobId}`, {
+          cache: 'no-store',
+        });
+        if (res.status === 404) {
+          window.sessionStorage.removeItem(gfStorageKey);
+          setGfJobId(null);
+          setGfRefining(false);
+          setGfJobMessage(null);
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as GfJobDetailResponse;
+        const job = data.job;
+        if (!job) return;
+
+        if (job.status === 'queued' || job.status === 'running') {
+          setGfJobMessage(job.message || 'Refining gluten-free steps…');
+          return;
+        }
+
+        window.sessionStorage.removeItem(gfStorageKey);
+        setGfJobId(null);
+        setGfRefining(false);
+        setGfJobMessage(null);
+
+        if (
+          job.status === 'completed' &&
+          data.result?.steps &&
+          data.result.steps.length > 0
+        ) {
+          const refinedSteps = data.result.steps;
+          setSteps((prev) =>
+            refinedSteps.map((text, idx) => ({
+              id: prev[idx]?.id || `step-${idx + 1}`,
+              order: idx + 1,
+              text,
+            })),
+          );
+          if (data.result.notes) {
+            const gfNote = data.result.notes.trim();
+            if (gfNote) {
+              setNotes((prev) => {
+                if (prev.includes(gfNote)) return prev;
+                return prev.trim()
+                  ? `${prev.trim()}\n\nGluten-Free Tip: ${gfNote}`
+                  : `Gluten-Free Tip: ${gfNote}`;
+              });
+            }
+          }
+          setGfSummary((prev) =>
+            prev
+              ? { ...prev, aiRefined: true }
+              : { changes: [], alreadyGlutenFree: false, aiRefined: true },
+          );
+          setGfAiNotice('Gluten-free steps refined by local AI and applied below.');
+          void fetch(`/api/extract/jobs/${jobId}`, { method: 'DELETE' }).catch(
+            () => undefined,
+          );
+        } else if (job.status === 'failed' || job.status === 'cancelled') {
+          setGfAiNotice(
+            job.error ||
+              'Local AI step refinement did not complete — your instant gluten-free swaps are still applied.',
+          );
+        }
+      } catch {
+        // ignore transient poll failure
+      }
+    },
+    [gfStorageKey],
+  );
+
+  useHouseholdSync(['extract_job_updated'], () => {
+    if (gfJobId) {
+      void checkGfJobStatus(gfJobId);
+    }
+  });
+
+  useEffect(() => {
+    if (!gfJobId) return;
+    const initTimer = window.setTimeout(() => {
+      void checkGfJobStatus(gfJobId);
+    }, 0);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkGfJobStatus(gfJobId);
+      }
+    }, 2500);
+    return () => {
+      window.clearTimeout(initTimer);
+      window.clearInterval(interval);
+    };
+  }, [checkGfJobStatus, gfJobId]);
+
+  function toggleFolder(folderId: string) {
+    setSelectedFolderIds((prev) =>
+      prev.includes(folderId)
+        ? prev.filter((id) => id !== folderId)
+        : [...prev, folderId],
+    );
+  }
+
+  async function handleCreateFolder() {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+    setCreatingFolder(true);
+    setFolderError(null);
+    try {
+      const res = await fetch('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const data = (await res.json()) as {
+        folder?: FolderRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.folder) {
+        setFolderError(data.error || 'Could not create folder.');
+        return;
+      }
+      setFolders((prev) => [...prev, data.folder!]);
+      setSelectedFolderIds((prev) =>
+        prev.includes(data.folder!.id) ? prev : [...prev, data.folder!.id],
+      );
+      setNewFolderName('');
+      setShowNewFolder(false);
+    } catch {
+      setFolderError('Network error while creating folder.');
+    } finally {
+      setCreatingFolder(false);
+    }
+  }
 
   function handleConvertGlutenFree() {
     setGfAiNotice(null);
@@ -189,12 +402,14 @@ export function RecipeForm({
 
     setGfRefining(true);
     setGfAiNotice(null);
+    setGfJobMessage('Queueing gluten-free step refinement…');
 
     try {
-      const res = await fetch('/api/extract/gluten-free', {
+      const res = await fetch('/api/extract/gluten-free?mode=queue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          recipeId: recipeId ?? null,
           title: title.trim() || 'Untitled Recipe',
           ingredients: validIngredients,
           steps: validSteps,
@@ -203,17 +418,20 @@ export function RecipeForm({
       });
 
       if (res.status === 401) {
+        setGfRefining(false);
+        setGfJobMessage(null);
         setGfAiNotice('Please sign in again to use local AI step refinement.');
         return;
       }
 
       const data = (await res.json()) as {
-        steps?: string[];
-        notes?: string;
+        job?: ExtractionJobSummary;
         error?: string;
       };
 
-      if (!res.ok || !data.steps || data.steps.length === 0) {
+      if (!res.ok || !data.job) {
+        setGfRefining(false);
+        setGfJobMessage(null);
         setGfAiNotice(
           data.error ||
             'Local AI is unavailable right now — your instant gluten-free swaps are still applied.',
@@ -221,30 +439,15 @@ export function RecipeForm({
         return;
       }
 
-      setSteps((prev) =>
-        data.steps!.map((text, idx) => ({
-          id: prev[idx]?.id || `step-${idx + 1}`,
-          order: idx + 1,
-          text,
-        })),
-      );
-
-      if (data.notes) {
-        const gfNote = data.notes.trim();
-        if (gfNote && !notes.includes(gfNote)) {
-          setNotes((prev) =>
-            prev.trim() ? `${prev.trim()}\n\nGluten-Free Tip: ${gfNote}` : `Gluten-Free Tip: ${gfNote}`,
-          );
-        }
-      }
-
-      setGfSummary((prev) => (prev ? { ...prev, aiRefined: true } : prev));
+      window.sessionStorage.setItem(gfStorageKey, data.job.id);
+      setGfJobId(data.job.id);
+      setGfJobMessage(data.job.message || 'Queued for local AI refinement…');
     } catch {
+      setGfRefining(false);
+      setGfJobMessage(null);
       setGfAiNotice(
         'Could not reach local AI — your instant gluten-free swaps are still applied.',
       );
-    } finally {
-      setGfRefining(false);
     }
   }
 
@@ -340,6 +543,7 @@ export function RecipeForm({
       ingredients: cleanedIngredients,
       steps: cleanedSteps,
       tags,
+      folderIds: selectedFolderIds,
       isFavorite: initialValues?.isFavorite ?? false,
       notes: notes.trim() || null,
     };
@@ -445,6 +649,23 @@ export function RecipeForm({
               </>
             )}
 
+            {gfRefining ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-start gap-2 text-xs sm:text-sm font-medium cp-ink cp-surface rounded-xl px-3 py-2 border cp-border"
+              >
+                <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0 mt-0.5" />
+                <div>
+                  <p>{gfJobMessage || 'Refining gluten-free steps in the background…'}</p>
+                  <p className="text-xs cp-ink-muted font-normal">
+                    Runs on the server — you can safely switch tabs or lock your
+                    phone while Ollama finishes.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+
             {gfAiNotice ? (
               <p className="text-xs sm:text-sm font-medium cp-accent-text">
                 {gfAiNotice}
@@ -455,6 +676,20 @@ export function RecipeForm({
               Double-check packaged sauces, broths, and oats for certified
               gluten-free labels.
             </p>
+          </div>
+        ) : gfRefining ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-start gap-2 text-xs sm:text-sm font-medium cp-ink cp-surface-muted rounded-xl px-3 py-2.5 border cp-border"
+          >
+            <Loader2 className="w-4 h-4 animate-spin cp-accent-text shrink-0 mt-0.5" />
+            <div>
+              <p>{gfJobMessage || 'Refining gluten-free steps in the background…'}</p>
+              <p className="text-xs cp-ink-muted font-normal">
+                Runs on the server — you can safely switch tabs or lock your phone.
+              </p>
+            </div>
           </div>
         ) : null}
       </Card>
@@ -530,6 +765,85 @@ export function RecipeForm({
               className="w-full min-h-[48px] px-3.5 rounded-xl border cp-border cp-surface cp-ink text-base"
             />
           </div>
+        </div>
+
+        {/* Folders Multi-Select Chip Picker */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold cp-ink flex items-center gap-1.5">
+              <Folder className="w-4 h-4 cp-accent-text" />
+              Folders
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewFolder((v) => !v);
+                setFolderError(null);
+              }}
+              className="text-xs font-semibold cp-accent-text hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              New Folder
+            </button>
+          </div>
+
+          <div
+            className="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Assign recipe folders"
+          >
+            {folders.map((folder) => {
+              const selected = selectedFolderIds.includes(folder.id);
+              return (
+                <button
+                  key={folder.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => toggleFolder(folder.id)}
+                  className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-full text-xs sm:text-sm font-medium border transition-colors cursor-pointer select-none ${
+                    selected
+                      ? 'cp-accent-bg border-transparent'
+                      : 'cp-surface cp-border cp-ink hover:bg-[var(--cp-surface-muted)]'
+                  }`}
+                >
+                  {selected ? <Check className="w-3.5 h-3.5" /> : null}
+                  {folder.name}
+                </button>
+              );
+            })}
+          </div>
+
+          {showNewFolder ? (
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <input
+                type="text"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateFolder();
+                  }
+                }}
+                placeholder="Folder name (e.g. Weeknight, Holiday)…"
+                aria-label="New folder name"
+                maxLength={80}
+                className="flex-1 min-h-[42px] px-3 rounded-xl border cp-border cp-surface cp-ink text-sm"
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={creatingFolder || !newFolderName.trim()}
+                onClick={() => void handleCreateFolder()}
+              >
+                {creatingFolder ? 'Creating…' : 'Create & Select'}
+              </Button>
+            </div>
+          ) : null}
+
+          {folderError ? (
+            <p className="text-xs font-medium cp-accent-text">{folderError}</p>
+          ) : null}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

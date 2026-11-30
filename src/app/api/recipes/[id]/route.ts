@@ -5,7 +5,8 @@ import { recipes } from '@/db/schema';
 import { recipeInputSchema } from '@/domain/types';
 import { requireAuth } from '@/server/auth';
 import { broadcastHouseholdEvent } from '@/server/events';
-import { cacheRemoteImage } from '@/server/images';
+import { getFolderIdsByRecipeIds, setRecipeFolders } from '@/server/folders';
+import { cacheRemoteImage, deleteLocalImageIfUnused } from '@/server/images';
 import { serializeRecipeRow } from '../route';
 
 export const dynamic = 'force-dynamic';
@@ -31,7 +32,10 @@ export async function GET(
     return NextResponse.json({ error: 'Recipe not found' }, { status: 404 });
   }
 
-  return NextResponse.json({ recipe: serializeRecipeRow(row) });
+  const folderMap = await getFolderIdsByRecipeIds([row.id]);
+  return NextResponse.json({
+    recipe: serializeRecipeRow(row, folderMap.get(row.id) ?? []),
+  });
 }
 
 export async function PATCH(
@@ -48,7 +52,8 @@ export async function PATCH(
     .where(and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)))
     .limit(1);
 
-  if (!existing[0]) {
+  const previousRecipe = existing[0];
+  if (!previousRecipe) {
     return NextResponse.json({ error: 'Recipe not found' }, { status: 404 });
   }
 
@@ -84,23 +89,45 @@ export async function PATCH(
       if (cached) updates.imagePath = cached;
     }
 
-    await db
-      .update(recipes)
-      .set(updates)
-      .where(
-        and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)),
-      );
+    if (Object.keys(updates).length > 0) {
+      await db
+        .update(recipes)
+        .set(updates)
+        .where(
+          and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)),
+        );
+    }
 
-    const updated = await db
-      .select()
-      .from(recipes)
-      .where(and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)))
-      .limit(1);
+    if (d.folderIds !== undefined) {
+      await setRecipeFolders(id, auth.user.householdId, d.folderIds);
+      broadcastHouseholdEvent(auth.user.householdId, 'folders');
+    }
+
+    if (
+      previousRecipe.imagePath &&
+      updates.imagePath !== undefined &&
+      updates.imagePath !== previousRecipe.imagePath
+    ) {
+      await deleteLocalImageIfUnused(previousRecipe.imagePath);
+    }
+
+    const [updated, folderMap] = await Promise.all([
+      db
+        .select()
+        .from(recipes)
+        .where(
+          and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)),
+        )
+        .limit(1),
+      getFolderIdsByRecipeIds([id]),
+    ]);
 
     broadcastHouseholdEvent(auth.user.householdId, 'recipes');
 
     return NextResponse.json({
-      recipe: updated[0] ? serializeRecipeRow(updated[0]) : null,
+      recipe: updated[0]
+        ? serializeRecipeRow(updated[0], folderMap.get(id) ?? [])
+        : null,
     });
   } catch (err) {
     console.error('[api/recipes/[id] PATCH] error:', err);
@@ -119,9 +146,19 @@ export async function DELETE(
   if (auth.error) return auth.error;
 
   const { id } = await context.params;
+  const existing = await db
+    .select({ imagePath: recipes.imagePath })
+    .from(recipes)
+    .where(and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)))
+    .limit(1);
+
   await db
     .delete(recipes)
     .where(and(eq(recipes.id, id), eq(recipes.householdId, auth.user.householdId)));
+
+  if (existing[0]?.imagePath) {
+    await deleteLocalImageIfUnused(existing[0].imagePath);
+  }
 
   broadcastHouseholdEvent(auth.user.householdId, 'recipes');
 

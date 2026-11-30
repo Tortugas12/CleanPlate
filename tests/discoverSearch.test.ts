@@ -912,4 +912,67 @@ describe('discover search helpers', () => {
     expect(chunksPulled).toBe(2);
     expect(streamCancelled).toBe(true);
   });
+
+  it('returns raw results immediately when enrichment exceeds fast budget and updates cache in background', async () => {
+    process.env.SEARXNG_URL = 'http://searxng.local:8080';
+
+    let resolvePageFetch!: (res: Response) => void;
+    const pageFetchPromise = new Promise<Response>((resolve) => {
+      resolvePageFetch = resolve;
+    });
+
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith('http://searxng.local:8080')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Chocolate Cake',
+                url: 'https://preppykitchen.com/chocolate-cake/',
+                content: 'Moist chocolate cake recipe.',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return pageFetchPromise;
+    });
+
+    const initial = await searchRecipes({
+      query: 'chocolate cake',
+      fastEnrichBudgetMs: 10,
+      fetchFn: mockFetch,
+    });
+
+    expect(initial.ok).toBe(true);
+    if (initial.ok) {
+      expect(initial.enriching).toBe(true);
+      expect(initial.items).toHaveLength(1);
+      expect(initial.items[0]?.imageUrl).toBeUndefined();
+    }
+
+    // Complete background enrichment
+    resolvePageFetch(
+      new Response(
+        '<html><head><meta property="og:image" content="https://preppykitchen.com/cake.jpg" /><script type="application/ld+json">{"@type":"Recipe","name":"Chocolate Cake"}</script></head></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    const refreshed = await searchRecipes({
+      query: 'chocolate cake',
+      fetchFn: mockFetch,
+    });
+    expect(refreshed.ok).toBe(true);
+    if (refreshed.ok) {
+      expect(refreshed.cached).toBe(true);
+      expect(refreshed.enriching).toBe(false);
+      expect(refreshed.items[0]?.imageUrl).toBe(
+        'https://preppykitchen.com/cake.jpg',
+      );
+    }
+  });
 });

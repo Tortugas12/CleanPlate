@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertTriangle,
@@ -34,9 +35,10 @@ import {
   RecipeForm,
   type RecipeFormInitialValues,
 } from '@/components/RecipeForm';
+import { inferAutoFolderSlugs } from '@/domain/folders';
 import { useHouseholdSync } from '@/hooks/useHouseholdSync';
 import { usePushNotifications } from '@/hooks/usePushNotifications';
-import type { RecipeInput, SourceType } from '@/domain/types';
+import type { FolderRecord, RecipeInput, SourceType } from '@/domain/types';
 import type { ExtractedRecipeDraft } from '@/domain/jsonld';
 import type { ExtractionJobSummary } from '@/server/extract/jobRunner';
 
@@ -117,10 +119,15 @@ function ImportPageContent() {
   const [dragActive, setDragActive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [queueConfirmation, setQueueConfirmation] = useState<string | null>(null);
+  const [duplicateRecipe, setDuplicateRecipe] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [jobs, setJobs] = useState<ExtractionJobSummary[]>([]);
+  const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [loadingJobId, setLoadingJobId] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
 
@@ -156,6 +163,21 @@ function ImportPageContent() {
     };
   }, []);
 
+  const loadFolders = useCallback(async (): Promise<FolderRecord[]> => {
+    try {
+      const res = await fetch('/api/folders', { cache: 'no-store' });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { folders?: FolderRecord[] };
+      if (Array.isArray(data.folders)) {
+        setFolders(data.folders);
+        return data.folders;
+      }
+    } catch {
+      // ignore transient network errors
+    }
+    return [];
+  }, []);
+
   const refreshJobs = useCallback(async () => {
     try {
       const res = await fetch('/api/extract/jobs', { cache: 'no-store' });
@@ -178,9 +200,10 @@ function ImportPageContent() {
       setLoadingJobId(jobId);
       setError(null);
       try {
-        const res = await fetch(`/api/extract/jobs/${jobId}`, {
-          cache: 'no-store',
-        });
+        const [res, availableFolders] = await Promise.all([
+          fetch(`/api/extract/jobs/${jobId}`, { cache: 'no-store' }),
+          folders.length > 0 ? Promise.resolve(folders) : loadFolders(),
+        ]);
         if (res.status === 401) {
           router.push('/login');
           return;
@@ -196,21 +219,34 @@ function ImportPageContent() {
         }
 
         if (data.result?.status === 'ok' && data.result.recipe) {
+          const rec = data.result.recipe;
+          const inferredSlugs = inferAutoFolderSlugs({
+            title: rec.title,
+            tags: rec.tags,
+            mealCategory: rec.mealCategory,
+            ingredients: rec.ingredients,
+          });
+          const slugToId = new Map(availableFolders.map((f) => [f.slug, f.id]));
+          const defaultFolderIds = inferredSlugs
+            .map((slug) => slugToId.get(slug))
+            .filter((fid): fid is string => Boolean(fid));
+
           setReviewingJobId(data.job.id);
           setDraft({
-            title: data.result.recipe.title,
+            title: rec.title,
             sourceUrl: data.result.sourceUrl || '',
             sourceType: toPersistedSourceType(data.result.sourceType),
             imagePath: null,
-            remoteImageUrl: data.result.recipe.remoteImageUrl,
-            servings: data.result.recipe.servings,
-            prepMinutes: data.result.recipe.prepMinutes,
-            cookMinutes: data.result.recipe.cookMinutes,
-            ingredients: data.result.recipe.ingredients,
-            steps: data.result.recipe.steps,
-            tags: data.result.recipe.tags,
+            remoteImageUrl: rec.remoteImageUrl,
+            servings: rec.servings,
+            prepMinutes: rec.prepMinutes,
+            cookMinutes: rec.cookMinutes,
+            ingredients: rec.ingredients,
+            steps: rec.steps,
+            tags: rec.tags,
+            folderIds: defaultFolderIds,
             isFavorite: false,
-            notes: data.result.recipe.notes || '',
+            notes: rec.notes || '',
           });
           setExtractedTranscript(data.result.extractedTranscript?.trim() || null);
           setExtractorBadge(formatExtractorBadge(data.result.extractor));
@@ -240,7 +276,7 @@ function ImportPageContent() {
         setLoadingJobId(null);
       }
     },
-    [router],
+    [folders, loadFolders, router],
   );
 
   const enqueueUrlOrText = useCallback(
@@ -248,6 +284,7 @@ function ImportPageContent() {
       setSubmitting(true);
       setError(null);
       setFallbackNotice(null);
+      setDuplicateRecipe(null);
 
       try {
         const res = await fetch('/api/extract/jobs', {
@@ -261,11 +298,16 @@ function ImportPageContent() {
         }
         const data = (await res.json()) as {
           job?: ExtractionJobSummary;
+          duplicateRecipe?: { id: string; title: string } | null;
           error?: string;
         };
         if (!res.ok) {
           setError(data.error || 'Could not queue recipe extraction.');
           return;
+        }
+
+        if (data.duplicateRecipe) {
+          setDuplicateRecipe(data.duplicateRecipe);
         }
 
         if (payload.rawText) {
@@ -401,6 +443,7 @@ function ImportPageContent() {
   useEffect(() => {
     const initTimer = window.setTimeout(() => {
       void refreshJobs();
+      void loadFolders();
     }, 0);
 
     const onVisibility = () => {
@@ -413,29 +456,34 @@ function ImportPageContent() {
       window.clearTimeout(initTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [refreshJobs]);
+  }, [loadFolders, refreshJobs]);
+
+  const importJobs = useMemo(
+    () => jobs.filter((j) => j.sourceType !== 'gluten_free'),
+    [jobs],
+  );
 
   const runningJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'running'),
-    [jobs],
+    () => importJobs.filter((j) => j.status === 'running'),
+    [importJobs],
   );
   const queuedJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'queued'),
-    [jobs],
+    () => importJobs.filter((j) => j.status === 'queued'),
+    [importJobs],
   );
   const readyJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'completed'),
-    [jobs],
+    () => importJobs.filter((j) => j.status === 'completed'),
+    [importJobs],
   );
   const attentionJobs = useMemo(
     () =>
-      jobs.filter(
+      importJobs.filter(
         (j) =>
           j.status === 'needs_manual_text' ||
           j.status === 'failed' ||
           j.status === 'cancelled',
       ),
-    [jobs],
+    [importJobs],
   );
 
   const hasActiveJobs = runningJobs.length > 0 || queuedJobs.length > 0;
@@ -617,10 +665,44 @@ function ImportPageContent() {
             type="button"
             aria-label="Dismiss confirmation"
             onClick={() => setQueueConfirmation(null)}
-            className="p-1 rounded-lg hover:opacity-80"
+            className="p-1 rounded-lg hover:opacity-80 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      ) : null}
+
+      {duplicateRecipe ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl cp-surface-muted border cp-border text-sm"
+        >
+          <span className="flex items-start gap-2 cp-ink">
+            <AlertTriangle className="w-4 h-4 cp-accent-text shrink-0 mt-0.5" />
+            <span>
+              This link is already in your cookbook as{' '}
+              <strong className="font-bold">{duplicateRecipe.title}</strong>.
+              Your new extraction was still queued in case you want to update or
+              re-import it.
+            </span>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              href={`/recipes/${duplicateRecipe.id}`}
+              className="inline-flex items-center justify-center min-h-[36px] px-3 rounded-xl text-xs font-bold cp-accent-bg whitespace-nowrap"
+            >
+              View Saved Recipe
+            </Link>
+            <button
+              type="button"
+              aria-label="Dismiss duplicate notice"
+              onClick={() => setDuplicateRecipe(null)}
+              className="p-1.5 rounded-lg hover:bg-black/10 cp-ink-muted cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       ) : null}
 

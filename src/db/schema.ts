@@ -191,3 +191,40 @@ export const pushSubscriptions = mysqlTable(
   ],
 );
 
+export const folders = mysqlTable(
+  'folders',
+  {
+    id: char('id', { length: 36 }).primaryKey(),
+    householdId: char('household_id', { length: 36 })
+      .notNull()
+      .references(() => households.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 80 }).notNull(),
+    slug: varchar('slug', { length: 80 }).notNull(),
+    isSystem: boolean('is_system').default(false).notNull(),
+    sortOrder: int('sort_order').default(100).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('folders_household_slug_uq').on(table.householdId, table.slug),
+    index('folders_household_idx').on(table.householdId),
+  ],
+);
+
+export const recipeFolders = mysqlTable(
+  'recipe_folders',
+  {
+    recipeId: char('recipe_id', { length: 36 })
+      .notNull()
+      .references(() => recipes.id, { onDelete: 'cascade' }),
+    folderId: char('folder_id', { length: 36 })
+      .notNull()
+      .references(() => folders.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('recipe_folders_pair_uq').on(table.recipeId, table.folderId),
+    index('recipe_folders_folder_idx').on(table.folderId),
+  ],
+);
+
+

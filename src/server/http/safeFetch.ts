@@ -6,6 +6,7 @@ export const BROWSER_USER_AGENT =
 export const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const IMPERSONATE_RETRY_STATUSES = new Set([401, 403, 429, 503]);
 const DEFAULT_MAX_REDIRECTS = 5;
 
 export class SafeFetchUrlError extends Error {
@@ -22,6 +23,12 @@ export interface SafeFetchOptions {
   signal?: AbortSignal;
   maxRedirects?: number;
   fetchFn?: typeof fetch;
+  /** Skip initial assertSafePublicUrl when caller already validated the URL (redirect hops are still validated). */
+  skipInitialValidation?: boolean;
+  /** Force browser-TLS impersonation (impit) on the first attempt. */
+  impersonate?: boolean;
+  /** Optional override for impit fetch transport (primarily for unit tests). */
+  impitFetchFn?: typeof fetch;
 }
 
 export interface SafeFetchResult {
@@ -29,27 +36,80 @@ export interface SafeFetchResult {
   finalUrl: URL;
 }
 
+interface ImpitClientLike {
+  fetch: (
+    url: string,
+    init?: {
+      method?: string;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    },
+  ) => Promise<Response>;
+}
+
+let impitClientPromise: Promise<ImpitClientLike | null> | null = null;
+
+async function getImpitClient(): Promise<ImpitClientLike | null> {
+  if (!impitClientPromise) {
+    impitClientPromise = import('impit')
+      .then(
+        ({ Impit }) =>
+          new Impit({
+            browser: 'chrome',
+            followRedirects: false,
+          }) as unknown as ImpitClientLike,
+      )
+      .catch((err) => {
+        console.warn(
+          '[safeFetch] impit unavailable; falling back to standard fetch:',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      });
+  }
+  return impitClientPromise;
+}
+
 function buildHeaders(
   customHeaders?: Record<string, string>,
 ): Record<string, string> {
   const merged: Record<string, string> = {};
-  let hasUserAgent = false;
-  let hasAcceptLanguage = false;
+  const presentLower = new Set<string>();
+  let acceptHeader = '';
 
   if (customHeaders) {
     for (const [key, value] of Object.entries(customHeaders)) {
       const lower = key.toLowerCase();
-      if (lower === 'user-agent') hasUserAgent = true;
-      if (lower === 'accept-language') hasAcceptLanguage = true;
+      presentLower.add(lower);
+      if (lower === 'accept') acceptHeader = value.toLowerCase();
       merged[key] = value;
     }
   }
 
-  if (!hasUserAgent) {
+  if (!presentLower.has('user-agent')) {
     merged['User-Agent'] = BROWSER_USER_AGENT;
   }
-  if (!hasAcceptLanguage) {
+  if (!presentLower.has('accept-language')) {
     merged['Accept-Language'] = DEFAULT_ACCEPT_LANGUAGE;
+  }
+
+  const isImageRequest = acceptHeader.startsWith('image/');
+  const isHtmlRequest =
+    !acceptHeader ||
+    acceptHeader.includes('text/html') ||
+    acceptHeader.includes('application/xhtml');
+
+  if (!presentLower.has('sec-fetch-dest')) {
+    merged['Sec-Fetch-Dest'] = isImageRequest ? 'image' : 'document';
+  }
+  if (!presentLower.has('sec-fetch-mode')) {
+    merged['Sec-Fetch-Mode'] = isImageRequest ? 'no-cors' : 'navigate';
+  }
+  if (!presentLower.has('sec-fetch-site')) {
+    merged['Sec-Fetch-Site'] = isImageRequest ? 'cross-site' : 'none';
+  }
+  if (isHtmlRequest && !presentLower.has('upgrade-insecure-requests')) {
+    merged['Upgrade-Insecure-Requests'] = '1';
   }
 
   return merged;
@@ -83,7 +143,9 @@ async function validatePublicUrl(rawUrl: string): Promise<URL> {
 /**
  * SSRF-safe outbound HTTP fetch that validates the initial URL and every
  * manual 3xx redirect hop against `assertSafePublicUrl`, sets consistent
- * desktop browser headers, and supports timeout + external AbortSignal.
+ * desktop browser headers, supports timeout + external AbortSignal, and
+ * automatically retries blocked (401/403/429/503) responses via Chrome TLS
+ * impersonation (`impit`).
  */
 export async function safeFetch(
   rawUrl: string,
@@ -96,22 +158,93 @@ export async function safeFetch(
     signal: externalSignal,
     maxRedirects = DEFAULT_MAX_REDIRECTS,
     fetchFn = fetch,
+    skipInitialValidation = false,
+    impersonate = false,
+    impitFetchFn,
   } = options;
 
   const headers = buildHeaders(customHeaders);
   const combinedSignal = buildSignal(timeoutMs, externalSignal);
 
-  let currentUrl = await validatePublicUrl(rawUrl);
+  let currentUrl: URL;
+  if (skipInitialValidation) {
+    try {
+      currentUrl = new URL(rawUrl);
+    } catch {
+      throw new SafeFetchUrlError('Invalid URL');
+    }
+  } else {
+    currentUrl = await validatePublicUrl(rawUrl);
+  }
+
   let currentMethod = method;
   let redirectCount = 0;
+  let useImpersonation = impersonate;
+  const canUseImpersonation = fetchFn === fetch || Boolean(impitFetchFn);
 
-  while (true) {
-    const response = await fetchFn(currentUrl.toString(), {
+  const executeTransport = async (
+    urlStr: string,
+    viaImpit: boolean,
+  ): Promise<Response | null> => {
+    if (viaImpit) {
+      if (impitFetchFn) {
+        return impitFetchFn(urlStr, {
+          method: currentMethod,
+          headers,
+          redirect: 'manual',
+          ...(combinedSignal ? { signal: combinedSignal } : {}),
+        });
+      }
+      const client = await getImpitClient();
+      if (!client) return null;
+      return client.fetch(urlStr, {
+        method: currentMethod,
+        headers,
+        ...(combinedSignal ? { signal: combinedSignal } : {}),
+      });
+    }
+
+    return fetchFn(urlStr, {
       method: currentMethod,
       headers,
       redirect: 'manual',
       ...(combinedSignal ? { signal: combinedSignal } : {}),
     });
+  };
+
+  while (true) {
+    let response = await executeTransport(
+      currentUrl.toString(),
+      useImpersonation && canUseImpersonation,
+    );
+
+    // If impit was requested upfront but unavailable, fall back to standard fetch
+    if (!response) {
+      useImpersonation = false;
+      response = (await executeTransport(currentUrl.toString(), false))!;
+    }
+
+    // Automatically fall back to impit Chrome TLS impersonation on bot-block status codes
+    if (
+      !useImpersonation &&
+      canUseImpersonation &&
+      IMPERSONATE_RETRY_STATUSES.has(response.status)
+    ) {
+      const impitResponse = await executeTransport(currentUrl.toString(), true).catch(
+        (err) => {
+          console.warn(
+            `[safeFetch] impit retry failed for ${currentUrl.hostname}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+          return null;
+        },
+      );
+      if (impitResponse) {
+        await response.body?.cancel().catch(() => undefined);
+        useImpersonation = true;
+        response = impitResponse;
+      }
+    }
 
     if (REDIRECT_STATUSES.has(response.status)) {
       const location = response.headers.get('location');

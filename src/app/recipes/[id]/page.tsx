@@ -5,9 +5,12 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
+  Check,
   ChefHat,
   Clock,
   ExternalLink,
+  Folder,
+  FolderPlus,
   Heart,
   Minus,
   Pencil,
@@ -15,11 +18,23 @@ import {
   ShoppingCart,
   Trash2,
 } from 'lucide-react';
-import { Button, Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
+import {
+  Button,
+  Card,
+  ErrorBanner,
+  LoadingSkeleton,
+  Modal,
+} from '@/components/ui';
 import { IngredientRow } from '@/components/IngredientRow';
 import { computeRecipePantryMatch } from '@/domain/pantryMatch';
 import { scaleQuantity } from '@/domain/scaling';
-import type { PantryItemRecord, RecipeRecord, UnitSystem } from '@/domain/types';
+import type {
+  FolderRecord,
+  PantryItemRecord,
+  RecipeRecord,
+  UnitSystem,
+} from '@/domain/types';
+import { useHouseholdSync } from '@/hooks/useHouseholdSync';
 import { usePreferences } from '@/hooks/usePreferences';
 import { readOfflineCache, writeOfflineCache } from '@/hooks/useOfflineCache';
 
@@ -34,6 +49,7 @@ export default function RecipeDetailPage({
 
   const [recipe, setRecipe] = useState<RecipeRecord | null>(null);
   const [pantryItems, setPantryItems] = useState<PantryItemRecord[]>([]);
+  const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,13 +58,19 @@ export default function RecipeDetailPage({
   const [addingGroceries, setAddingGroceries] = useState(false);
   const [groceryNotice, setGroceryNotice] = useState<string | null>(null);
 
+  const [foldersOpen, setFoldersOpen] = useState(false);
+  const [savingFolders, setSavingFolders] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [folderError, setFolderError] = useState<string | null>(null);
+
   const unitSystem = unitOverride ?? prefs.unitSystem;
   const targetServings = servingsOverride ?? recipe?.servings ?? 4;
 
   const fetchDetail = useCallback(async () => {
-    const [recRes, panRes] = await Promise.all([
+    const [recRes, panRes, folRes] = await Promise.all([
       fetch(`/api/recipes/${id}`, { cache: 'no-store' }),
       fetch('/api/pantry', { cache: 'no-store' }),
+      fetch('/api/folders', { cache: 'no-store' }),
     ]);
 
     if (recRes.status === 401) {
@@ -66,11 +88,19 @@ export default function RecipeDetailPage({
     const panData = panRes.ok
       ? ((await panRes.json()) as { items: PantryItemRecord[] })
       : { items: [] };
+    const folData = folRes.ok
+      ? ((await folRes.json()) as { folders: FolderRecord[] })
+      : { folders: [] };
 
     writeOfflineCache(`recipe:${id}`, recData.recipe);
     writeOfflineCache('pantry', panData.items);
+    writeOfflineCache('folders', folData.folders);
 
-    return { recipe: recData.recipe, pantry: panData.items };
+    return {
+      recipe: recData.recipe,
+      pantry: panData.items,
+      folders: folData.folders,
+    };
   }, [id, router]);
 
   useEffect(() => {
@@ -80,15 +110,18 @@ export default function RecipeDetailPage({
         if (!active || !res) return;
         setRecipe(res.recipe);
         setPantryItems(res.pantry);
+        setFolders(res.folders);
         setLoading(false);
       })
       .catch((err: unknown) => {
         if (!active) return;
         const cached = readOfflineCache<RecipeRecord>(`recipe:${id}`);
         const cachedPantry = readOfflineCache<PantryItemRecord[]>('pantry');
+        const cachedFolders = readOfflineCache<FolderRecord[]>('folders');
         if (cached) {
           setRecipe(cached);
           setPantryItems(cachedPantry || []);
+          setFolders(cachedFolders || []);
         } else {
           setError(err instanceof Error ? err.message : 'Unable to load recipe');
         }
@@ -98,6 +131,17 @@ export default function RecipeDetailPage({
       active = false;
     };
   }, [fetchDetail, id]);
+
+  useHouseholdSync(['recipes', 'folders'], () => {
+    void fetchDetail()
+      .then((res) => {
+        if (!res) return;
+        setRecipe(res.recipe);
+        setPantryItems(res.pantry);
+        setFolders(res.folders);
+      })
+      .catch(() => undefined);
+  });
 
   const inStockSet = useMemo(
     () => new Set(pantryItems.filter((p) => p.inStock).map((p) => p.normalizedName)),
@@ -116,6 +160,12 @@ export default function RecipeDetailPage({
     return computeRecipePantryMatch(recipe.ingredients, inStockSet);
   }, [recipe, inStockSet]);
 
+  const assignedFolders = useMemo(() => {
+    if (!recipe) return [];
+    const assignedSet = new Set(recipe.folderIds ?? []);
+    return folders.filter((f) => assignedSet.has(f.id));
+  }, [folders, recipe]);
+
   async function toggleFavorite() {
     if (!recipe) return;
     const next = !recipe.isFavorite;
@@ -125,6 +175,79 @@ export default function RecipeDetailPage({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ isFavorite: next }),
     });
+  }
+
+  async function toggleRecipeFolder(folderId: string) {
+    if (!recipe) return;
+    const current = recipe.folderIds ?? [];
+    const nextIds = current.includes(folderId)
+      ? current.filter((fid) => fid !== folderId)
+      : [...current, folderId];
+
+    setRecipe({ ...recipe, folderIds: nextIds });
+    setSavingFolders(true);
+    setFolderError(null);
+    try {
+      const res = await fetch(`/api/recipes/${recipe.id}/folders`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderIds: nextIds }),
+      });
+      if (!res.ok) {
+        setRecipe({ ...recipe, folderIds: current });
+        setFolderError('Could not update folders.');
+        return;
+      }
+      const data = (await res.json()) as { folderIds: string[] };
+      setRecipe((prev) => (prev ? { ...prev, folderIds: data.folderIds } : prev));
+    } catch {
+      setRecipe({ ...recipe, folderIds: current });
+      setFolderError('Network error while updating folders.');
+    } finally {
+      setSavingFolders(false);
+    }
+  }
+
+  async function handleCreateAndAssignFolder(e: React.FormEvent) {
+    e.preventDefault();
+    if (!recipe) return;
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+
+    setSavingFolders(true);
+    setFolderError(null);
+    try {
+      const res = await fetch('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const data = (await res.json()) as { folder?: FolderRecord; error?: string };
+      if (!res.ok || !data.folder) {
+        setFolderError(data.error || 'Could not create folder.');
+        return;
+      }
+      const created = data.folder;
+      setFolders((prev) => [...prev, created]);
+      setNewFolderName('');
+
+      const nextIds = [...(recipe.folderIds ?? []), created.id];
+      const assignRes = await fetch(`/api/recipes/${recipe.id}/folders`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderIds: nextIds }),
+      });
+      if (assignRes.ok) {
+        const assigned = (await assignRes.json()) as { folderIds: string[] };
+        setRecipe((prev) =>
+          prev ? { ...prev, folderIds: assigned.folderIds } : prev,
+        );
+      }
+    } catch {
+      setFolderError('Network error while creating folder.');
+    } finally {
+      setSavingFolders(false);
+    }
   }
 
   async function handleDelete() {
@@ -215,6 +338,18 @@ export default function RecipeDetailPage({
           <Button
             variant="secondary"
             size="sm"
+            onClick={() => {
+              setFolderError(null);
+              setFoldersOpen(true);
+            }}
+            aria-label="Manage recipe folders"
+          >
+            <Folder className="w-4 h-4 cp-accent-text" />
+            <span className="hidden sm:inline">Folders</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={toggleFavorite}
             aria-label={recipe.isFavorite ? 'Remove favorite' : 'Add favorite'}
           >
@@ -283,8 +418,19 @@ export default function RecipeDetailPage({
             ) : null}
           </div>
 
-          {recipe.tags.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5 pt-1">
+          {assignedFolders.length > 0 || recipe.tags.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {assignedFolders.map((folder) => (
+                <button
+                  key={folder.id}
+                  type="button"
+                  onClick={() => setFoldersOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold cp-accent-soft cursor-pointer hover:opacity-90"
+                >
+                  <Folder className="w-3 h-3" />
+                  {folder.name}
+                </button>
+              ))}
               {recipe.tags.map((tag) => (
                 <span
                   key={tag}
@@ -340,7 +486,6 @@ export default function RecipeDetailPage({
             <h2 className="text-xl font-bold cp-ink">Ingredients</h2>
 
             <div className="flex items-center gap-2">
-              {/* US / Metric Toggle */}
               <div className="inline-flex rounded-xl cp-surface-muted p-0.5 border cp-border">
                 {(['us', 'metric'] as UnitSystem[]).map((sys) => (
                   <button
@@ -443,6 +588,84 @@ export default function RecipeDetailPage({
           Start Cooking
         </Link>
       </div>
+
+      {/* Assign Folders Modal */}
+      <Modal
+        open={foldersOpen}
+        title="Assign Folders"
+        onClose={() => {
+          setFoldersOpen(false);
+          setFolderError(null);
+        }}
+      >
+        <div className="space-y-4">
+          {folderError ? (
+            <ErrorBanner
+              message={folderError}
+              onDismiss={() => setFolderError(null)}
+            />
+          ) : null}
+
+          <p className="text-sm cp-ink-muted">
+            Tap any folder to add or remove this recipe. Recipes can belong to
+            multiple folders at once.
+          </p>
+
+          <div
+            className="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Toggle folders for recipe"
+          >
+            {folders.map((folder) => {
+              const selected = (recipe.folderIds ?? []).includes(folder.id);
+              return (
+                <button
+                  key={folder.id}
+                  type="button"
+                  aria-pressed={selected}
+                  disabled={savingFolders}
+                  onClick={() => void toggleRecipeFolder(folder.id)}
+                  className={`inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-full text-sm font-medium border transition-colors cursor-pointer select-none ${
+                    selected
+                      ? 'cp-accent-bg border-transparent'
+                      : 'cp-surface cp-border cp-ink hover:bg-[var(--cp-surface-muted)]'
+                  }`}
+                >
+                  {selected ? (
+                    <Check className="w-4 h-4" />
+                  ) : (
+                    <Folder className="w-4 h-4 opacity-60" />
+                  )}
+                  {folder.name}
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={handleCreateAndAssignFolder}
+            className="flex gap-2 pt-2 border-t cp-border"
+          >
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="Create & assign new folder…"
+              aria-label="New folder name"
+              maxLength={80}
+              className="flex-1 min-h-[44px] px-3.5 rounded-xl border cp-border cp-surface cp-ink text-sm"
+            />
+            <Button
+              type="submit"
+              size="sm"
+              disabled={savingFolders || !newFolderName.trim()}
+            >
+              <FolderPlus className="w-4 h-4" />
+              Add
+            </Button>
+          </form>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   AISLE_CATEGORIES,
+  MEAL_CATEGORIES,
   type Ingredient,
   type RecipeStep,
 } from '@/domain/types';
@@ -120,6 +121,7 @@ Fields:
 - ingredients: [{ quantity: number|null (convert fractions to decimals), unit: string|null (e.g. tsp, tbsp, cup, oz, fl oz, lb, g, kg, ml, L, clove, can, pinch), name: string, notes: string|null, aisle: "Produce"|"Dairy & Eggs"|"Meat & Seafood"|"Bakery"|"Pantry & Dry Goods"|"Spices"|"Frozen"|"Other" }]
 - steps: ordered array of clear, complete cooking step strings
 - tags: up to 5 short lowercase tags
+- mealCategory: one of "breakfast", "lunch", "dinner", "dessert", or null
 - notes: short tip or null
 Return ONLY valid JSON matching the schema.`;
 
@@ -153,6 +155,10 @@ const RECIPE_JSON_SCHEMA = {
       type: 'array',
       items: { type: 'string' },
     },
+    mealCategory: {
+      type: ['string', 'null'],
+      enum: [...MEAL_CATEGORIES, null],
+    },
     notes: { type: ['string', 'null'] },
   },
 };
@@ -175,6 +181,7 @@ const ollamaResponseSchema = z.object({
     .min(1, 'At least one ingredient is required'),
   steps: z.array(z.string().trim().min(1).max(4000)).min(1, 'At least one step is required'),
   tags: z.array(z.string().trim().min(1).max(50)).max(10).catch([]),
+  mealCategory: z.enum(MEAL_CATEGORIES).nullable().optional().catch(null).default(null),
   notes: z.string().trim().max(2000).nullable().optional().default(null),
 });
 
@@ -516,6 +523,14 @@ function toExtractedDraft(
     text,
   }));
 
+  const tags = [...parsed.tags];
+  if (
+    parsed.mealCategory &&
+    !tags.some((t) => t.toLowerCase() === parsed.mealCategory)
+  ) {
+    tags.push(parsed.mealCategory);
+  }
+
   return {
     title: parsed.title,
     servings: parsed.servings,
@@ -523,7 +538,8 @@ function toExtractedDraft(
     cookMinutes: parsed.cookMinutes,
     ingredients,
     steps,
-    tags: parsed.tags,
+    tags: tags.slice(0, 10),
+    mealCategory: parsed.mealCategory ?? null,
     notes: parsed.notes,
     remoteImageUrl,
   };

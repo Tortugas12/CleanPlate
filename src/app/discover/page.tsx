@@ -1,15 +1,17 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
+  AlertTriangle,
   CheckCircle2,
   Compass,
   ExternalLink,
   Globe,
   Info,
   Link2,
+  Loader2,
   PackageCheck,
   RefreshCw,
   Search,
@@ -25,6 +27,8 @@ import {
   ErrorBanner,
 } from '@/components/ui';
 import type { PantryItemRecord } from '@/domain/types';
+import { useHouseholdSync } from '@/hooks/useHouseholdSync';
+import type { ExtractionJobSummary } from '@/server/extract/jobRunner';
 
 type DiscoverProviderType = 'searxng' | 'brave' | 'duckduckgo' | 'themealdb';
 
@@ -51,6 +55,7 @@ interface DiscoverApiResponse {
   category?: string | null;
   provider?: DiscoverProviderType;
   cached?: boolean;
+  enriching?: boolean;
   rateLimited?: boolean;
   fallbackUsed?: boolean;
   fallbackReason?: string | null;
@@ -59,6 +64,44 @@ interface DiscoverApiResponse {
   items?: DiscoverCardItem[];
   sections?: DiscoverSection[];
   error?: string;
+}
+
+const TRACKING_PARAMS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  'igshid',
+  'si',
+]);
+
+function normalizeUrlClient(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    parsed.hostname = host;
+    parsed.hash = '';
+    for (const key of [...parsed.searchParams.keys()]) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith('utm_') || TRACKING_PARAMS.has(lower)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    let pathname = parsed.pathname.replace(/\/+$/, '');
+    if (pathname === '/') pathname = '';
+    const search = parsed.searchParams.toString();
+    return `${parsed.protocol}//${host}${pathname}${search ? `?${search}` : ''}`;
+  } catch {
+    return null;
+  }
 }
 
 function formatProviderLabel(provider: DiscoverProviderType): string {
@@ -111,7 +154,6 @@ function pickPantrySearchIngredients(items: PantryItemRecord[]): string[] {
   );
   const pool = substantive.length > 0 ? substantive : inStock;
 
-  // Pick up to 3 items from different categories when possible for better recipe matches
   const chosen: PantryItemRecord[] = [];
   const usedCategories = new Set<string>();
 
@@ -167,7 +209,17 @@ function getDiscoverImageSrc(imageUrl?: string): string | null {
   return trimmed;
 }
 
-function DiscoverResultCard({ item }: { item: DiscoverCardItem }) {
+function DiscoverResultCard({
+  item,
+  job,
+  queuing,
+  onQueueImport,
+}: {
+  item: DiscoverCardItem;
+  job?: ExtractionJobSummary;
+  queuing: boolean;
+  onQueueImport: (item: DiscoverCardItem) => void;
+}) {
   const proxiedSrc = getDiscoverImageSrc(item.imageUrl);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showThumbnail = Boolean(proxiedSrc) && failedSrc !== proxiedSrc;
@@ -229,14 +281,49 @@ function DiscoverResultCard({ item }: { item: DiscoverCardItem }) {
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             Already Saved
           </Link>
-        ) : (
+        ) : queuing || job?.status === 'queued' ? (
+          <button
+            type="button"
+            disabled
+            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-surface-muted border cp-border cp-ink-muted opacity-80 cursor-not-allowed"
+          >
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            Queued…
+          </button>
+        ) : job?.status === 'running' ? (
+          <button
+            type="button"
+            disabled
+            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-accent-soft border border-current/15 cursor-not-allowed"
+          >
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            Extracting…
+          </button>
+        ) : job?.status === 'completed' ? (
           <Link
-            href={`/import?url=${encodeURIComponent(item.url)}`}
-            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-accent-bg shadow-xs transition-colors"
+            href={`/import?job=${encodeURIComponent(job.id)}`}
+            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-pantry-badge border border-current/15 transition-opacity hover:opacity-90"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            Ready to Review
+          </Link>
+        ) : job?.status === 'needs_manual_text' || job?.status === 'failed' ? (
+          <Link
+            href={`/import?job=${encodeURIComponent(job.id)}`}
+            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-surface-muted border cp-border cp-ink hover:opacity-90"
+          >
+            <AlertTriangle className="w-4 h-4 cp-accent-text shrink-0" />
+            Needs Review
+          </Link>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onQueueImport(item)}
+            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-accent-bg shadow-xs transition-colors cursor-pointer"
           >
             <Sparkles className="w-4 h-4 shrink-0" />
-            Import &amp; Preview
-          </Link>
+            Queue Import
+          </button>
         )}
       </div>
     </Card>
@@ -260,6 +347,43 @@ export default function DiscoverPage() {
   const [error, setError] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+
+  const [jobs, setJobs] = useState<ExtractionJobSummary[]>([]);
+  const [queuingUrls, setQueuingUrls] = useState<Set<string>>(() => new Set());
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
+
+  const requestTokenRef = useRef(0);
+  const enrichTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const clearEnrichTimer = useCallback(() => {
+    if (enrichTimerRef.current !== null) {
+      window.clearTimeout(enrichTimerRef.current);
+      enrichTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearEnrichTimer();
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, [clearEnrichTimer]);
+
+  const refreshJobs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/extract/jobs', { cache: 'no-store' });
+      if (res.status === 401 || !res.ok) return;
+      const data = (await res.json()) as { jobs?: ExtractionJobSummary[] };
+      if (Array.isArray(data.jobs)) {
+        setJobs(data.jobs);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
 
   const queryDiscover = useCallback(
     async (opts: {
@@ -304,6 +428,12 @@ export default function DiscoverPage() {
   const applyDiscoverResponse = useCallback(
     (
       data: (DiscoverApiResponse & { _ok?: boolean; _status?: number }) | null,
+      opts?: {
+        q?: string;
+        category?: string | null;
+        token?: number;
+        allowEnrichRefresh?: boolean;
+      },
     ) => {
       if (!data) return;
       if (data._ok === false) {
@@ -343,12 +473,43 @@ export default function DiscoverPage() {
       if (data.mode === 'search') {
         setMode('search');
         setItems(data.items ?? []);
+
+        // Schedule a single silent background refresh when thumbnails are still enriching
+        if (
+          data.enriching &&
+          opts?.allowEnrichRefresh &&
+          opts.token !== undefined
+        ) {
+          const expectedToken = opts.token;
+          clearEnrichTimer();
+          enrichTimerRef.current = window.setTimeout(() => {
+            if (requestTokenRef.current !== expectedToken) return;
+            void queryDiscover({
+              q: opts.q,
+              category: opts.category,
+              refresh: false,
+            })
+              .then((refreshed) => {
+                if (
+                  requestTokenRef.current !== expectedToken ||
+                  !refreshed ||
+                  (refreshed as { _ok?: boolean })._ok === false
+                ) {
+                  return;
+                }
+                if (refreshed.mode === 'search' && refreshed.items) {
+                  setItems(refreshed.items);
+                }
+              })
+              .catch(() => undefined);
+          }, 2000);
+        }
       } else {
         setMode('recommendations');
         setSections(data.sections ?? []);
       }
     },
-    [],
+    [clearEnrichTimer, queryDiscover],
   );
 
   const fetchDiscover = useCallback(
@@ -356,41 +517,142 @@ export default function DiscoverPage() {
       q?: string;
       category?: string | null;
       refresh?: boolean;
+      silent?: boolean;
     }) => {
-      setLoading(true);
-      setError(null);
-      setIsRateLimited(false);
-      setFallbackReason(null);
+      const token = ++requestTokenRef.current;
+      clearEnrichTimer();
+
+      if (!opts.silent) {
+        setLoading(true);
+        setError(null);
+        setIsRateLimited(false);
+        setFallbackReason(null);
+      }
 
       try {
         const data = await queryDiscover(opts);
-        applyDiscoverResponse(data);
+        if (requestTokenRef.current !== token) return;
+        applyDiscoverResponse(data, {
+          q: opts.q,
+          category: opts.category,
+          token,
+          allowEnrichRefresh: !opts.silent,
+        });
       } catch {
-        setError('Network error while searching for recipes.');
+        if (requestTokenRef.current !== token) return;
+        if (!opts.silent) {
+          setError('Network error while searching for recipes.');
+        }
       } finally {
-        setLoading(false);
+        if (requestTokenRef.current === token && !opts.silent) {
+          setLoading(false);
+        }
       }
     },
-    [applyDiscoverResponse, queryDiscover],
+    [applyDiscoverResponse, clearEnrichTimer, queryDiscover],
   );
 
   useEffect(() => {
-    let active = true;
+    const token = ++requestTokenRef.current;
+    const jobsTimer = window.setTimeout(() => {
+      void refreshJobs();
+    }, 0);
     queryDiscover({})
       .then((data) => {
-        if (!active) return;
-        applyDiscoverResponse(data);
+        if (requestTokenRef.current !== token) return;
+        applyDiscoverResponse(data, { token, allowEnrichRefresh: false });
         setLoading(false);
       })
       .catch(() => {
-        if (!active) return;
+        if (requestTokenRef.current !== token) return;
         setError('Network error while searching for recipes.');
         setLoading(false);
       });
     return () => {
-      active = false;
+      window.clearTimeout(jobsTimer);
     };
-  }, [applyDiscoverResponse, queryDiscover]);
+  }, [applyDiscoverResponse, queryDiscover, refreshJobs]);
+
+  useHouseholdSync(['extract_job_updated', 'recipes'], () => {
+    void refreshJobs();
+    if (mode === 'search' && (activeQuery || activeCategory)) {
+      void fetchDiscover({
+        q: activeQuery,
+        category: activeCategory,
+        silent: true,
+      });
+    } else {
+      void fetchDiscover({ silent: true });
+    }
+  });
+
+  const jobByNormalizedUrl = useMemo(() => {
+    const map = new Map<string, ExtractionJobSummary>();
+    for (const job of jobs) {
+      if (job.sourceType !== 'url' || job.status === 'cancelled') continue;
+      const norm = normalizeUrlClient(job.sourceUrl || job.sourceLabel);
+      if (!norm) continue;
+      if (!map.has(norm)) {
+        map.set(norm, job);
+      }
+    }
+    return map;
+  }, [jobs]);
+
+  const handleQueueImport = useCallback(
+    async (item: DiscoverCardItem) => {
+      setQueuingUrls((prev) => {
+        const next = new Set(prev);
+        next.add(item.normalizedUrl);
+        return next;
+      });
+      setError(null);
+
+      try {
+        const res = await fetch('/api/extract/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: item.url }),
+        });
+
+        if (res.status === 401) {
+          router.push('/login');
+          return;
+        }
+
+        const data = (await res.json()) as {
+          job?: ExtractionJobSummary;
+          error?: string;
+        };
+
+        if (!res.ok || !data.job) {
+          setError(data.error || 'Could not queue recipe import.');
+          return;
+        }
+
+        setJobs((prev) => [data.job!, ...prev.filter((j) => j.id !== data.job!.id)]);
+        setQueueNotice(
+          `Queued "${item.title}" in the background — keep browsing or review it on Import when ready.`,
+        );
+        if (noticeTimerRef.current !== null) {
+          window.clearTimeout(noticeTimerRef.current);
+        }
+        noticeTimerRef.current = window.setTimeout(() => {
+          setQueueNotice(null);
+          noticeTimerRef.current = null;
+        }, 4500);
+      } catch {
+        setError('Network error while queueing recipe import.');
+      } finally {
+        setQueuingUrls((prev) => {
+          const next = new Set(prev);
+          next.delete(item.normalizedUrl);
+          return next;
+        });
+      }
+    },
+    [router],
+  );
 
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -496,8 +758,8 @@ export default function DiscoverPage() {
             Discover Recipes
           </h1>
           <p className="text-sm sm:text-base cp-ink-muted">
-            Search the web for recipes and import any result straight into a
-            clean, fluff-free preview.
+            Search the web for recipes and queue imports in the background without
+            leaving this page.
           </p>
         </div>
 
@@ -506,7 +768,7 @@ export default function DiscoverPage() {
           className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold cp-surface border cp-border cp-ink hover:bg-[var(--cp-surface-muted)] shrink-0"
         >
           <Link2 className="w-4 h-4" />
-          Paste URL Manually
+          Import Queue
         </Link>
       </div>
 
@@ -563,6 +825,36 @@ export default function DiscoverPage() {
           ))}
         </div>
       </div>
+
+      {/* Queue Confirmation Toast */}
+      {queueNotice ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl cp-pantry-badge text-sm font-semibold"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{queueNotice}</span>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              href="/import"
+              className="underline font-bold whitespace-nowrap"
+            >
+              View Queue
+            </Link>
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => setQueueNotice(null)}
+              className="p-1 rounded-lg hover:opacity-80 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Empty Pantry Inline Hint */}
       {pantryHint ? (
@@ -682,7 +974,13 @@ export default function DiscoverPage() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {items.map((item) => (
-                <DiscoverResultCard key={item.normalizedUrl} item={item} />
+                <DiscoverResultCard
+                  key={item.normalizedUrl}
+                  item={item}
+                  job={jobByNormalizedUrl.get(item.normalizedUrl)}
+                  queuing={queuingUrls.has(item.normalizedUrl)}
+                  onQueueImport={(card) => void handleQueueImport(card)}
+                />
               ))}
             </div>
           )}
@@ -695,7 +993,7 @@ export default function DiscoverPage() {
                 Fresh Ideas for Your Kitchen
               </h2>
               <p className="text-xs sm:text-sm cp-ink-muted">
-                Curated picks you can preview and save in one tap
+                Curated picks you can queue in one tap and review whenever ready
               </p>
             </div>
             <Button
@@ -744,6 +1042,9 @@ export default function DiscoverPage() {
                       <DiscoverResultCard
                         key={`${section.id}:${item.normalizedUrl}`}
                         item={item}
+                        job={jobByNormalizedUrl.get(item.normalizedUrl)}
+                        queuing={queuingUrls.has(item.normalizedUrl)}
+                        onQueueImport={(card) => void handleQueueImport(card)}
                       />
                     ))}
                   </div>

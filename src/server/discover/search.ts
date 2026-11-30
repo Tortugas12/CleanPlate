@@ -44,6 +44,7 @@ export type DiscoverSearchOutcome =
       ok: true;
       provider: DiscoverProvider;
       cached: boolean;
+      enriching?: boolean;
       items: DiscoverResultItem[];
       fallbackUsed?: boolean;
       fallbackReason?: string;
@@ -203,9 +204,10 @@ const SEARXNG_TIMEOUT_MS = 8000;
 const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
 const ENRICH_CONCURRENCY = 8;
-const ENRICH_MAX_ITEMS = 8;
+const ENRICH_MAX_ITEMS = 15;
 const ENRICH_TIMEOUT_MS = 2500;
-const ENRICH_OVERALL_TIMEOUT_MS = 3000;
+const ENRICH_OVERALL_TIMEOUT_MS = 3500;
+const ENRICH_FAST_BUDGET_MS = 600;
 const ENRICH_MAX_BYTES = 256 * 1024;
 
 interface CacheEntry {
@@ -215,6 +217,7 @@ interface CacheEntry {
 }
 
 const searchCache = new Map<string, CacheEntry>();
+const inFlightEnrichments = new Map<string, Promise<void>>();
 let ddgQueue: Promise<void> = Promise.resolve();
 let lastDdgRequestAt = 0;
 
@@ -224,6 +227,7 @@ function sleep(ms: number): Promise<void> {
 
 export function resetDiscoverCacheAndPacingForTests(): void {
   searchCache.clear();
+  inFlightEnrichments.clear();
   ddgQueue = Promise.resolve();
   lastDdgRequestAt = 0;
   resetTheMealDbCacheForTests();
@@ -1068,6 +1072,7 @@ export async function searchRecipes(options: {
   refresh?: boolean;
   limit?: number;
   enrich?: boolean;
+  fastEnrichBudgetMs?: number;
   fetchFn?: typeof fetch;
 }): Promise<DiscoverSearchOutcome> {
   const effectiveQuery = buildRecipeSearchQuery(options.query);
@@ -1081,6 +1086,7 @@ export async function searchRecipes(options: {
 
   const limit = options.limit ?? 15;
   const shouldEnrich = options.enrich ?? true;
+  const fastBudgetMs = options.fastEnrichBudgetMs ?? ENRICH_FAST_BUDGET_MS;
   const cacheKey = `${options.isPreset ? 'preset' : 'query'}:${effectiveQuery.toLowerCase()}:${limit}`;
 
   if (!options.refresh) {
@@ -1090,6 +1096,7 @@ export async function searchRecipes(options: {
         ok: true,
         provider: cached.provider,
         cached: true,
+        enriching: inFlightEnrichments.has(cacheKey),
         items: cached.items,
       };
     }
@@ -1100,6 +1107,60 @@ export async function searchRecipes(options: {
   const searxngUrl = process.env.SEARXNG_URL?.trim();
   const braveApiKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
 
+  const finalizeWithAsyncEnrichment = async (
+    rawItems: DiscoverResultItem[],
+    provider: DiscoverProvider,
+  ): Promise<DiscoverSearchOutcome> => {
+    setCachedEntry(cacheKey, {
+      items: rawItems,
+      provider,
+      expiresAt: Date.now() + ttlMs,
+    });
+
+    if (!shouldEnrich || rawItems.length === 0) {
+      return {
+        ok: true,
+        provider,
+        cached: false,
+        enriching: false,
+        items: rawItems,
+      };
+    }
+
+    let enrichPromise = inFlightEnrichments.get(cacheKey);
+    if (!enrichPromise) {
+      enrichPromise = enrichSearchResults(rawItems, fetchFn)
+        .then((enriched) => {
+          setCachedEntry(cacheKey, {
+            items: enriched,
+            provider,
+            expiresAt: Date.now() + ttlMs,
+          });
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (inFlightEnrichments.get(cacheKey) === enrichPromise) {
+            inFlightEnrichments.delete(cacheKey);
+          }
+        });
+      inFlightEnrichments.set(cacheKey, enrichPromise);
+    }
+
+    if (fastBudgetMs > 0) {
+      await Promise.race([enrichPromise, sleep(fastBudgetMs)]);
+    }
+
+    const latest = searchCache.get(cacheKey);
+    const stillEnriching = inFlightEnrichments.has(cacheKey);
+    return {
+      ok: true,
+      provider,
+      cached: false,
+      enriching: stillEnriching,
+      items: latest?.items ?? rawItems,
+    };
+  };
+
   // 1. SearXNG
   if (searxngUrl) {
     const searxItems = await querySearxng(
@@ -1109,20 +1170,7 @@ export async function searchRecipes(options: {
       fetchFn,
     );
     if (searxItems !== null) {
-      const enriched = shouldEnrich
-        ? await enrichSearchResults(searxItems, fetchFn)
-        : searxItems;
-      setCachedEntry(cacheKey, {
-        items: enriched,
-        provider: 'searxng',
-        expiresAt: Date.now() + ttlMs,
-      });
-      return {
-        ok: true,
-        provider: 'searxng',
-        cached: false,
-        items: enriched,
-      };
+      return finalizeWithAsyncEnrichment(searxItems, 'searxng');
     }
   }
 
@@ -1135,41 +1183,14 @@ export async function searchRecipes(options: {
       fetchFn,
     );
     if (braveItems !== null) {
-      const enriched = shouldEnrich
-        ? await enrichSearchResults(braveItems, fetchFn)
-        : braveItems;
-      setCachedEntry(cacheKey, {
-        items: enriched,
-        provider: 'brave',
-        expiresAt: Date.now() + ttlMs,
-      });
-      return {
-        ok: true,
-        provider: 'brave',
-        cached: false,
-        items: enriched,
-      };
+      return finalizeWithAsyncEnrichment(braveItems, 'brave');
     }
   }
 
   // 3. DuckDuckGo (HTML + Lite fallback)
   const ddgResult = await queryDuckDuckGo(effectiveQuery, limit, fetchFn);
   if (ddgResult.ok) {
-    const enriched = shouldEnrich
-      ? await enrichSearchResults(ddgResult.items, fetchFn)
-      : ddgResult.items;
-    setCachedEntry(cacheKey, {
-      items: enriched,
-      provider: 'duckduckgo',
-      expiresAt: Date.now() + ttlMs,
-    });
-
-    return {
-      ok: true,
-      provider: 'duckduckgo',
-      cached: false,
-      items: enriched,
-    };
+    return finalizeWithAsyncEnrichment(ddgResult.items, 'duckduckgo');
   }
 
   // 4. TheMealDB automatic fallback when web search tiers are rate-limited or unavailable
@@ -1179,6 +1200,7 @@ export async function searchRecipes(options: {
       ok: true,
       provider: 'themealdb',
       cached: false,
+      enriching: false,
       items: mealDbItems,
       fallbackUsed: true,
       fallbackReason:

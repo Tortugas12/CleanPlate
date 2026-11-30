@@ -168,6 +168,7 @@ export async function GET(request: Request) {
     category: category ?? null,
     provider: outcome.provider,
     cached: outcome.cached,
+    enriching: outcome.enriching ?? false,
     fallbackUsed: outcome.fallbackUsed ?? false,
     fallbackReason: outcome.fallbackReason ?? null,
     items: attachSavedStatus(outcome.items, savedMap),

@@ -7,13 +7,19 @@ import { extractionJobs } from '@/db/schema';
 import { broadcastHouseholdEvent } from '@/server/events';
 import { getDataDir, sendPushToUser, type PushNotificationPayload } from '@/server/push';
 import {
+  refineGlutenFreeSteps,
+  type GlutenFreeRefineInput,
+} from './glutenFreeRefine';
+import {
   runExtractionPipeline,
   runUploadedMediaPipeline,
   type ExtractProgressEvent,
   type ExtractionResult,
 } from './pipeline';
 
-export type ExtractionJobSourceType = 'url' | 'text' | 'upload';
+export type ExtractionJobSourceType = 'url' | 'text' | 'upload' | 'gluten_free';
+
+export type ExtractionJobLane = 'fast' | 'heavy';
 
 export type ExtractionJobStatus =
   | 'queued'
@@ -23,12 +29,31 @@ export type ExtractionJobStatus =
   | 'failed'
   | 'cancelled';
 
+export interface GlutenFreeJobPayload {
+  recipeId?: string | null;
+  title: string;
+  ingredients: GlutenFreeRefineInput['ingredients'];
+  steps: string[];
+  changes: GlutenFreeRefineInput['changes'];
+}
+
+export interface GlutenFreeJobResult {
+  status: 'ok';
+  extractor: 'ollama';
+  sourceType: 'gluten_free';
+  steps: string[];
+  notes: string | null;
+  recipeId: string | null;
+}
+
 export interface ExtractionJobPayload {
   url?: string;
   rawText?: string;
   uploadPath?: string;
   filename?: string;
   notes?: string;
+  glutenFree?: GlutenFreeJobPayload;
+  retryCount?: number;
 }
 
 export interface ExtractionJobRecord {
@@ -79,7 +104,10 @@ export interface JobRunnerStore {
   recoverStaleRunningJobs: (errorMsg: string, now: Date) => Promise<number>;
   pruneOldTerminalJobs: (cutoff: Date) => Promise<number>;
   listActiveUploadPaths: () => Promise<string[]>;
-  claimNextQueuedJob: (now: Date) => Promise<ExtractionJobRecord | null>;
+  claimNextQueuedJob: (
+    now: Date,
+    lane?: ExtractionJobLane,
+  ) => Promise<ExtractionJobRecord | null>;
   updateJobProgress: (
     jobId: string,
     patch: {
@@ -126,6 +154,7 @@ export interface JobRunnerDeps {
   store?: JobRunnerStore;
   runExtractionPipelineFn?: typeof runExtractionPipeline;
   runUploadedMediaPipelineFn?: typeof runUploadedMediaPipeline;
+  refineGlutenFreeStepsFn?: typeof refineGlutenFreeSteps;
   sendPushFn?: (userId: string, payload: PushNotificationPayload) => Promise<void>;
   broadcastFn?: (householdId: string) => void;
   tmpUploadsDir?: string;
@@ -133,8 +162,12 @@ export interface JobRunnerDeps {
 }
 
 interface RunnerGlobalState {
-  running: boolean;
+  fastActive: number;
+  heavyActive: number;
   initialized: boolean;
+  initPromise: Promise<void> | null;
+  claimLock: Promise<void>;
+  activeLanePromises: Set<Promise<void>>;
   activeControllers: Map<string, AbortController>;
   cancelledIds: Set<string>;
 }
@@ -150,16 +183,42 @@ const TERMINAL_STATUSES: ExtractionJobStatus[] = [
   'cancelled',
 ];
 
+const FAST_LANE_CONCURRENCY = 2;
+const HEAVY_LANE_CONCURRENCY = 1;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
 const DEFAULT_PROGRESS_THROTTLE_MS = 750;
 const RESTART_ERROR_MESSAGE =
   'Interrupted by server restart. Tap Retry to run again.';
+const HEAVY_VIDEO_HOST_REGEX =
+  /(^|\.)(youtube\.com|youtu\.be|tiktok\.com|instagram\.com)$/i;
+
+export function classifyJobLane(
+  sourceType: string,
+  payload: ExtractionJobPayload,
+): ExtractionJobLane {
+  if (sourceType === 'upload') return 'heavy';
+  if (sourceType === 'url' && payload.url) {
+    try {
+      const host = new URL(payload.url).hostname.toLowerCase();
+      if (HEAVY_VIDEO_HOST_REGEX.test(host)) {
+        return 'heavy';
+      }
+    } catch {
+      // Malformed URL falls into fast lane where validation will fail quickly
+    }
+  }
+  return 'fast';
+}
 
 function getRunnerState(): RunnerGlobalState {
   if (!globalForJobRunner.cleanplateJobRunner) {
     globalForJobRunner.cleanplateJobRunner = {
-      running: false,
+      fastActive: 0,
+      heavyActive: 0,
       initialized: false,
+      initPromise: null,
+      claimLock: Promise.resolve(),
+      activeLanePromises: new Set(),
       activeControllers: new Map(),
       cancelledIds: new Set(),
     };
@@ -174,8 +233,12 @@ export function resetJobRunnerStateForTests(): void {
   }
   state.activeControllers.clear();
   state.cancelledIds.clear();
-  state.running = false;
+  state.activeLanePromises.clear();
+  state.fastActive = 0;
+  state.heavyActive = 0;
   state.initialized = false;
+  state.initPromise = null;
+  state.claimLock = Promise.resolve();
 }
 
 export function getTmpUploadsDir(): string {
@@ -191,6 +254,9 @@ export function buildSourceLabel(
   }
   if (sourceType === 'upload') {
     return (payload.filename || 'Uploaded media').trim().slice(0, 500);
+  }
+  if (sourceType === 'gluten_free') {
+    return `Gluten-Free: ${payload.glutenFree?.title || 'Recipe'}`.slice(0, 500);
   }
   const firstLine = (payload.rawText || '')
     .split(/\r?\n/)
@@ -210,19 +276,26 @@ export function parseJobPayload(payloadJson: string): ExtractionJobPayload {
 
 export function parseJobResult(
   resultJson: string | null,
-): ExtractionResult | null {
+): ExtractionResult | GlutenFreeJobResult | null {
   if (!resultJson) return null;
   try {
-    return JSON.parse(resultJson) as ExtractionResult;
+    return JSON.parse(resultJson) as ExtractionResult | GlutenFreeJobResult;
   } catch {
     return null;
   }
+}
+
+function isGlutenFreeJobResult(
+  result: ExtractionResult | GlutenFreeJobResult,
+): result is GlutenFreeJobResult {
+  return result.sourceType === 'gluten_free';
 }
 
 export function toJobSummary(
   row: ExtractionJobRecord,
   queuePosition?: number,
 ): ExtractionJobSummary {
+  const parsedPayload = parseJobPayload(row.payloadJson);
   const parsedResult = parseJobResult(row.resultJson);
   const summary: ExtractionJobSummary = {
     id: row.id,
@@ -245,13 +318,22 @@ export function toJobSummary(
     summary.queuePosition = queuePosition;
   }
 
+  if (row.sourceType === 'url' && parsedPayload.url) {
+    summary.sourceUrl = parsedPayload.url;
+  }
+
   if (parsedResult) {
-    summary.sourceUrl = parsedResult.sourceUrl;
-    if (parsedResult.status === 'ok') {
-      summary.recipeTitle = parsedResult.recipe.title;
-      summary.ingredientCount = parsedResult.recipe.ingredients.length;
-      summary.stepCount = parsedResult.recipe.steps.length;
+    if (isGlutenFreeJobResult(parsedResult)) {
       summary.extractor = parsedResult.extractor;
+      summary.stepCount = parsedResult.steps.length;
+    } else {
+      summary.sourceUrl = parsedResult.sourceUrl ?? summary.sourceUrl ?? null;
+      if (parsedResult.status === 'ok') {
+        summary.recipeTitle = parsedResult.recipe.title;
+        summary.ingredientCount = parsedResult.recipe.ingredients.length;
+        summary.stepCount = parsedResult.recipe.steps.length;
+        summary.extractor = parsedResult.extractor;
+      }
     }
   }
 
@@ -262,25 +344,52 @@ function createDrizzleJobStore(): JobRunnerStore {
   return {
     async recoverStaleRunningJobs(errorMsg, now) {
       const staleRows = await db
-        .select({ id: extractionJobs.id, householdId: extractionJobs.householdId })
+        .select({
+          id: extractionJobs.id,
+          householdId: extractionJobs.householdId,
+          payloadJson: extractionJobs.payloadJson,
+        })
         .from(extractionJobs)
         .where(eq(extractionJobs.status, 'running'));
 
       if (staleRows.length === 0) return 0;
 
-      await db
-        .update(extractionJobs)
-        .set({
-          status: 'failed',
-          stage: 'failed',
-          message: errorMsg,
-          error: errorMsg,
-          completedAt: now,
-        })
-        .where(eq(extractionJobs.status, 'running'));
-
       const notifiedHouseholds = new Set<string>();
       for (const row of staleRows) {
+        const payload = parseJobPayload(row.payloadJson);
+        const retryCount = payload.retryCount ?? 0;
+
+        if (retryCount < 1) {
+          const updatedPayload: ExtractionJobPayload = {
+            ...payload,
+            retryCount: retryCount + 1,
+          };
+          await db
+            .update(extractionJobs)
+            .set({
+              status: 'queued',
+              stage: 'queued',
+              percent: 0,
+              message: 'Re-queued after server restart…',
+              payloadJson: JSON.stringify(updatedPayload),
+              startedAt: null,
+              completedAt: null,
+              error: null,
+            })
+            .where(eq(extractionJobs.id, row.id));
+        } else {
+          await db
+            .update(extractionJobs)
+            .set({
+              status: 'failed',
+              stage: 'failed',
+              message: errorMsg,
+              error: errorMsg,
+              completedAt: now,
+            })
+            .where(eq(extractionJobs.id, row.id));
+        }
+
         if (!notifiedHouseholds.has(row.householdId)) {
           notifiedHouseholds.add(row.householdId);
           broadcastHouseholdEvent(row.householdId, 'extract_job_updated');
@@ -328,15 +437,22 @@ function createDrizzleJobStore(): JobRunnerStore {
       return paths;
     },
 
-    async claimNextQueuedJob(now) {
+    async claimNextQueuedJob(now, lane) {
       const rows = await db
         .select()
         .from(extractionJobs)
         .where(eq(extractionJobs.status, 'queued'))
         .orderBy(asc(extractionJobs.createdAt))
-        .limit(1);
+        .limit(25);
 
-      const next = rows[0];
+      const next = lane
+        ? rows.find(
+            (r) =>
+              classifyJobLane(r.sourceType, parseJobPayload(r.payloadJson)) ===
+              lane,
+          )
+        : rows[0];
+
       if (!next) return null;
 
       await db
@@ -345,7 +461,10 @@ function createDrizzleJobStore(): JobRunnerStore {
           status: 'running',
           stage: 'starting',
           percent: 5,
-          message: 'Starting extraction…',
+          message:
+            next.sourceType === 'gluten_free'
+              ? 'Refining gluten-free steps…'
+              : 'Starting extraction…',
           startedAt: now,
           error: null,
         })
@@ -622,6 +741,79 @@ async function processSingleJob(
   };
 
   try {
+    if (job.sourceType === 'gluten_free') {
+      const gf = payload.glutenFree;
+      if (!gf) {
+        throw new Error('Gluten-free refinement payload is missing.');
+      }
+      const runGfRefine = deps.refineGlutenFreeStepsFn ?? refineGlutenFreeSteps;
+      onProgress({
+        stage: 'ai_load',
+        percent: 25,
+        message: 'Refining gluten-free steps with local AI…',
+        elapsedMs: 0,
+      });
+
+      const refined = await runGfRefine(
+        {
+          title: gf.title,
+          ingredients: gf.ingredients,
+          steps: gf.steps,
+          changes: gf.changes,
+        },
+        {
+          signal: controller.signal,
+          onProgress: (info) => {
+            onProgress({
+              stage: info.phase === 'loading' ? 'ai_load' : 'ai_generate',
+              percent: Math.min(90, 30 + Math.round(info.tokensGenerated / 8)),
+              message:
+                info.phase === 'loading'
+                  ? `Loading ${info.model}…`
+                  : `Refining gluten-free steps (${info.tokensGenerated} tokens)…`,
+              elapsedMs: info.elapsedMs,
+              tokensGenerated: info.tokensGenerated,
+              model: info.model,
+            });
+          },
+        },
+      );
+
+      await pendingProgressChain;
+      if (controller.signal.aborted || state.cancelledIds.has(job.id)) {
+        return;
+      }
+
+      const gfResult: GlutenFreeJobResult = {
+        status: 'ok',
+        extractor: 'ollama',
+        sourceType: 'gluten_free',
+        steps: refined.steps,
+        notes: refined.notes,
+        recipeId: gf.recipeId ?? null,
+      };
+
+      await store.finishJob(job.id, {
+        status: 'completed',
+        stage: 'done',
+        percent: 100,
+        message: 'Gluten-free steps ready',
+        resultJson: JSON.stringify(gfResult),
+        error: null,
+        completedAt: new Date(),
+      });
+      broadcast(job.householdId);
+      await sendPush(job.userId, {
+        title: 'Gluten-Free Steps Ready!',
+        body: `Refined gluten-free steps for ${gf.title} are ready.`,
+        url: gf.recipeId
+          ? `/recipes/${gf.recipeId}/edit?gfJob=${job.id}`
+          : `/import?job=${job.id}`,
+        tag: `gf-${job.id}`,
+      });
+      return;
+    }
+
     let result: ExtractionResult;
     if (job.sourceType === 'upload') {
       if (!payload.uploadPath) {
@@ -717,7 +909,10 @@ async function processSingleJob(
     });
     broadcast(job.householdId);
     await sendPush(job.userId, {
-      title: 'Recipe Import Failed',
+      title:
+        job.sourceType === 'gluten_free'
+          ? 'Gluten-Free Refinement Failed'
+          : 'Recipe Import Failed',
       body: errorMessage,
       url: `/import?job=${job.id}`,
       tag: `extract-${job.id}`,
@@ -731,36 +926,88 @@ async function processSingleJob(
   }
 }
 
-export function kickJobRunner(deps: JobRunnerDeps = {}): Promise<void> {
+async function claimNextLocked(
+  store: JobRunnerStore,
+  lane: ExtractionJobLane,
+): Promise<ExtractionJobRecord | null> {
   const state = getRunnerState();
-  if (state.running) {
-    return Promise.resolve();
+  const nextClaim = state.claimLock.then(() =>
+    store.claimNextQueuedJob(new Date(), lane),
+  );
+  state.claimLock = nextClaim.then(
+    () => undefined,
+    () => undefined,
+  );
+  return nextClaim;
+}
+
+function spawnLaneWorker(
+  lane: ExtractionJobLane,
+  store: JobRunnerStore,
+  deps: JobRunnerDeps,
+): Promise<void> {
+  const state = getRunnerState();
+  if (lane === 'fast') {
+    state.fastActive += 1;
+  } else {
+    state.heavyActive += 1;
   }
 
-  state.running = true;
-  const store = deps.store ?? createDrizzleJobStore();
-
-  return (async () => {
+  const workerPromise = (async () => {
     try {
-      if (!state.initialized) {
-        state.initialized = true;
-        await recoverInterruptedJobs(deps);
-      }
-
       while (true) {
-        const nextJob = await store.claimNextQueuedJob(new Date());
-        if (!nextJob) {
-          break;
-        }
+        const nextJob = await claimNextLocked(store, lane);
+        if (!nextJob) break;
         await processSingleJob(nextJob, deps);
       }
     } catch (err) {
       console.error(
-        '[extract/jobRunner] Worker loop error:',
+        `[extract/jobRunner] ${lane} lane worker error:`,
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      state.running = false;
+      if (lane === 'fast') {
+        state.fastActive = Math.max(0, state.fastActive - 1);
+      } else {
+        state.heavyActive = Math.max(0, state.heavyActive - 1);
+      }
+    }
+  })();
+
+  state.activeLanePromises.add(workerPromise);
+  void workerPromise.finally(() => {
+    state.activeLanePromises.delete(workerPromise);
+  });
+  return workerPromise;
+}
+
+export function kickJobRunner(deps: JobRunnerDeps = {}): Promise<void> {
+  const state = getRunnerState();
+  const store = deps.store ?? createDrizzleJobStore();
+
+  return (async () => {
+    if (!state.initialized) {
+      if (!state.initPromise) {
+        state.initPromise = recoverInterruptedJobs(deps)
+          .catch(() => undefined)
+          .finally(() => {
+            state.initialized = true;
+            state.initPromise = null;
+          });
+      }
+      await state.initPromise;
+    }
+
+    const spawned: Promise<void>[] = [];
+    while (state.fastActive < FAST_LANE_CONCURRENCY) {
+      spawned.push(spawnLaneWorker('fast', store, deps));
+    }
+    while (state.heavyActive < HEAVY_LANE_CONCURRENCY) {
+      spawned.push(spawnLaneWorker('heavy', store, deps));
+    }
+
+    if (spawned.length > 0) {
+      await Promise.all(spawned);
     }
   })();
 }

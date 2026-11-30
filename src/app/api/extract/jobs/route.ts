@@ -2,8 +2,9 @@ import { NextResponse } from 'next/server';
 import { and, eq, gte, inArray, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '@/db';
-import { extractionJobs } from '@/db/schema';
+import { extractionJobs, recipes } from '@/db/schema';
 import { requireAuth } from '@/server/auth';
+import { normalizeRecipeUrl } from '@/server/discover/search';
 import {
   enqueueExtractionJob,
   kickJobRunner,
@@ -90,6 +91,29 @@ export async function POST(request: Request) {
   const hasRawText = Boolean(parsed.data.rawText && parsed.data.rawText.length > 0);
   const sourceType = hasRawText ? 'text' : 'url';
 
+  let duplicateRecipe: { id: string; title: string } | null = null;
+  if (sourceType === 'url' && parsed.data.url) {
+    const targetNormalized = normalizeRecipeUrl(parsed.data.url);
+    if (targetNormalized) {
+      const existingRows = await db
+        .select({
+          id: recipes.id,
+          title: recipes.title,
+          sourceUrl: recipes.sourceUrl,
+        })
+        .from(recipes)
+        .where(eq(recipes.householdId, auth.user.householdId));
+
+      for (const row of existingRows) {
+        if (!row.sourceUrl) continue;
+        if (normalizeRecipeUrl(row.sourceUrl) === targetNormalized) {
+          duplicateRecipe = { id: row.id, title: row.title };
+          break;
+        }
+      }
+    }
+  }
+
   const job = await enqueueExtractionJob({
     householdId: auth.user.householdId,
     userId: auth.user.id,
@@ -100,5 +124,5 @@ export async function POST(request: Request) {
     },
   });
 
-  return NextResponse.json({ job }, { status: 202 });
+  return NextResponse.json({ job, duplicateRecipe }, { status: 202 });
 }

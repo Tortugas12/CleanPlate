@@ -90,3 +90,51 @@ export function getMimeTypeForFilename(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
   return EXT_TO_MIME.get(ext) ?? 'image/jpeg';
 }
+
+/**
+ * Deletes a locally cached upload image if no recipes reference it in the database.
+ */
+export async function deleteLocalImageIfUnused(
+  filename: string | null | undefined,
+  options?: {
+    uploadsDir?: string;
+    countReferencesFn?: (safeName: string) => Promise<number>;
+  },
+): Promise<boolean> {
+  if (!filename || !filename.trim()) return false;
+  const safeName = path.basename(filename.trim());
+  if (!safeName || safeName === '.' || safeName === '..') return false;
+
+  try {
+    let refCount: number;
+    if (options?.countReferencesFn) {
+      refCount = await options.countReferencesFn(safeName);
+    } else {
+      const [{ eq, sql }, { db }, { recipes }] = await Promise.all([
+        import('drizzle-orm'),
+        import('@/db'),
+        import('@/db/schema'),
+      ]);
+      const rows = await db
+        .select({ count: sql<number>`count(*)` })
+        .from(recipes)
+        .where(eq(recipes.imagePath, safeName));
+      refCount = Number(rows[0]?.count ?? 0);
+    }
+
+    if (refCount > 0) return false;
+
+    const targetPath = path.join(options?.uploadsDir ?? getUploadsDir(), safeName);
+    await fs.unlink(targetPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') {
+      console.warn(
+        `[images] Failed to delete unused image (${safeName}):`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    return false;
+  }
+}

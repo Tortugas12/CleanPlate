@@ -12,6 +12,7 @@ import type {
 export const THEMEALDB_BASE_URL = 'https://www.themealdb.com/api/json/v1/1';
 const THEMEALDB_TIMEOUT_MS = 8000;
 const RECOMMENDATIONS_TTL_MS = 30 * 60 * 1000;
+const RECOMMENDATIONS_STALE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface TheMealDbRawMeal {
   idMeal?: unknown;
@@ -128,12 +129,15 @@ const FILLER_WORDS = new Set([
 interface RecommendationsCacheEntry {
   sections: DiscoverSection[];
   expiresAt: number;
+  staleUntil: number;
 }
 
 let recommendationsCache: RecommendationsCacheEntry | null = null;
+let recommendationsRefreshInFlight: Promise<DiscoverSection[]> | null = null;
 
 export function resetTheMealDbCacheForTests(): void {
   recommendationsCache = null;
+  recommendationsRefreshInFlight = null;
 }
 
 export function buildTheMealDbUrl(idMeal: string): string {
@@ -335,38 +339,10 @@ export async function searchTheMealDb(
   return collected.slice(0, limit);
 }
 
-export async function getTheMealDbRecommendations(
-  refreshOrOptions?:
-    | boolean
-    | {
-        refresh?: boolean;
-        perSectionLimit?: number;
-        fetchFn?: typeof fetch;
-      },
-): Promise<{ cached: boolean; sections: DiscoverSection[] }> {
-  const opts =
-    typeof refreshOrOptions === 'boolean'
-      ? { refresh: refreshOrOptions }
-      : (refreshOrOptions ?? {});
-
-  const refresh = opts.refresh ?? false;
-  const perSectionLimit = opts.perSectionLimit ?? 6;
-  const fetchFn = opts.fetchFn ?? fetch;
-
-  if (
-    !refresh &&
-    recommendationsCache &&
-    Date.now() <= recommendationsCache.expiresAt
-  ) {
-    return {
-      cached: true,
-      sections: recommendationsCache.sections.map((section) => ({
-        ...section,
-        items: section.items.slice(0, perSectionLimit),
-      })),
-    };
-  }
-
+async function fetchTheMealDbRecommendationSections(
+  perSectionLimit: number,
+  fetchFn: typeof fetch,
+): Promise<DiscoverSection[]> {
   const sections: DiscoverSection[] = await Promise.all(
     THEMEALDB_RECOMMENDATION_SHELVES.map(async (shelf) => {
       const categoryResults = await Promise.all(
@@ -415,16 +391,85 @@ export async function getTheMealDbRecommendations(
 
   const hasAnyItems = sections.some((s) => s.items.length > 0);
   if (hasAnyItems) {
+    const now = Date.now();
     recommendationsCache = {
       sections,
-      expiresAt: Date.now() + RECOMMENDATIONS_TTL_MS,
+      expiresAt: now + RECOMMENDATIONS_TTL_MS,
+      staleUntil: now + RECOMMENDATIONS_STALE_TTL_MS,
     };
   }
+
+  return sections;
+}
+
+export async function getTheMealDbRecommendations(
+  refreshOrOptions?:
+    | boolean
+    | {
+        refresh?: boolean;
+        perSectionLimit?: number;
+        fetchFn?: typeof fetch;
+      },
+): Promise<{ cached: boolean; sections: DiscoverSection[] }> {
+  const opts =
+    typeof refreshOrOptions === 'boolean'
+      ? { refresh: refreshOrOptions }
+      : (refreshOrOptions ?? {});
+
+  const refresh = opts.refresh ?? false;
+  const perSectionLimit = opts.perSectionLimit ?? 6;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const now = Date.now();
+
+  if (!refresh && recommendationsCache) {
+    if (now <= recommendationsCache.expiresAt) {
+      return {
+        cached: true,
+        sections: recommendationsCache.sections.map((section) => ({
+          ...section,
+          items: section.items.slice(0, perSectionLimit),
+        })),
+      };
+    }
+
+    // Stale-while-revalidate: serve stale (< 24h) immediately and refresh in background
+    if (now <= recommendationsCache.staleUntil) {
+      if (!recommendationsRefreshInFlight) {
+        recommendationsRefreshInFlight = fetchTheMealDbRecommendationSections(
+          Math.max(perSectionLimit, 6),
+          fetchFn,
+        )
+          .catch(() => [])
+          .finally(() => {
+            recommendationsRefreshInFlight = null;
+          });
+      }
+      return {
+        cached: true,
+        sections: recommendationsCache.sections.map((section) => ({
+          ...section,
+          items: section.items.slice(0, perSectionLimit),
+        })),
+      };
+    }
+  }
+
+  const sections = await fetchTheMealDbRecommendationSections(
+    perSectionLimit,
+    fetchFn,
+  );
 
   return {
     cached: false,
     sections,
   };
+}
+
+/**
+ * Warms the Discover Home recommendations cache in the background on server boot.
+ */
+export async function warmDiscoverRecommendations(): Promise<void> {
+  await getTheMealDbRecommendations({ perSectionLimit: 6 });
 }
 
 function normalizeTheMealDbMeasure(rawMeasure: string): string {

@@ -108,6 +108,54 @@ describe('safeFetch', () => {
     ).rejects.toThrow(/Too many redirects/i);
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
+
+  it('retries with impit transport on HTTP 403 and still enforces SSRF redirect checks', async () => {
+    const primaryFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+    const impitFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response('<html>Recipe OK</html>', { status: 200 }),
+      );
+
+    const { response } = await safeFetch('https://preppykitchen.com/cake/', {
+      fetchFn: primaryFetch,
+      impitFetchFn: impitFetch,
+      headers: { Accept: 'text/html' },
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('<html>Recipe OK</html>');
+    expect(primaryFetch).toHaveBeenCalledTimes(1);
+    expect(impitFetch).toHaveBeenCalledTimes(1);
+
+    const reqHeaders = primaryFetch.mock.calls[0]?.[1]?.headers as Record<
+      string,
+      string
+    >;
+    expect(reqHeaders['Sec-Fetch-Dest']).toBe('document');
+    expect(reqHeaders['Sec-Fetch-Mode']).toBe('navigate');
+    expect(reqHeaders['Upgrade-Insecure-Requests']).toBe('1');
+
+    // SSRF redirect returned by impit must still be blocked
+    const blockedPrimary = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+    const ssrfImpit = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { Location: 'http://127.0.0.1/secret' },
+      }),
+    );
+
+    await expect(
+      safeFetch('https://example.com/blog', {
+        fetchFn: blockedPrimary,
+        impitFetchFn: ssrfImpit,
+      }),
+    ).rejects.toThrow(SafeFetchUrlError);
+  });
 });
 
 describe('readBoundedText', () => {

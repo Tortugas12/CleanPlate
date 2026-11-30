@@ -77,6 +77,7 @@ export default function EditRecipePage({
       </div>
 
       <RecipeForm
+        recipeId={recipe.id}
         initialValues={{
           title: recipe.title,
           sourceUrl: recipe.sourceUrl || '',
@@ -89,6 +90,7 @@ export default function EditRecipePage({
           ingredients: recipe.ingredients,
           steps: recipe.steps,
           tags: recipe.tags,
+          folderIds: recipe.folderIds ?? [],
           isFavorite: recipe.isFavorite,
           notes: recipe.notes || '',
         }}

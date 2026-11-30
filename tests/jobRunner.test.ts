@@ -5,14 +5,18 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ExtractedRecipeDraft } from '@/domain/jsonld';
 import {
   cancelOrDismissJob,
+  classifyJobLane,
   enqueueExtractionJob,
   kickJobRunner,
+  parseJobPayload,
   recoverInterruptedJobs,
   resetJobRunnerStateForTests,
+  toJobSummary,
   type ExtractionJobRecord,
   type JobRunnerDeps,
   type JobRunnerStore,
 } from '@/server/extract/jobRunner';
+import { deleteLocalImageIfUnused } from '@/server/images';
 import type { PushNotificationPayload } from '@/server/push';
 
 const tempDirs: string[] = [];
@@ -62,12 +66,29 @@ function createInMemoryStore(initialRows: ExtractionJobRecord[] = []): {
       let count = 0;
       for (const row of rows.values()) {
         if (row.status === 'running') {
-          row.status = 'failed';
-          row.stage = 'failed';
-          row.message = errorMsg;
-          row.error = errorMsg;
-          row.completedAt = now;
-          row.updatedAt = now;
+          const payload = parseJobPayload(row.payloadJson);
+          const retryCount = payload.retryCount ?? 0;
+          if (retryCount < 1) {
+            row.status = 'queued';
+            row.stage = 'queued';
+            row.percent = 0;
+            row.message = 'Re-queued after server restart…';
+            row.payloadJson = JSON.stringify({
+              ...payload,
+              retryCount: retryCount + 1,
+            });
+            row.startedAt = null;
+            row.completedAt = null;
+            row.error = null;
+            row.updatedAt = now;
+          } else {
+            row.status = 'failed';
+            row.stage = 'failed';
+            row.message = errorMsg;
+            row.error = errorMsg;
+            row.completedAt = now;
+            row.updatedAt = now;
+          }
           count += 1;
         }
       }
@@ -102,16 +123,23 @@ function createInMemoryStore(initialRows: ExtractionJobRecord[] = []): {
       return paths;
     },
 
-    async claimNextQueuedJob(now) {
+    async claimNextQueuedJob(now, lane) {
       const queued = Array.from(rows.values())
-        .filter((r) => r.status === 'queued')
+        .filter((r) => {
+          if (r.status !== 'queued') return false;
+          if (!lane) return true;
+          return classifyJobLane(r.sourceType, parseJobPayload(r.payloadJson)) === lane;
+        })
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       const next = queued[0];
       if (!next) return null;
       next.status = 'running';
       next.stage = 'starting';
       next.percent = 5;
-      next.message = 'Starting extraction…';
+      next.message =
+        next.sourceType === 'gluten_free'
+          ? 'Refining gluten-free steps…'
+          : 'Starting extraction…';
       next.startedAt = now;
       next.updatedAt = now;
       return { ...next };
@@ -224,11 +252,11 @@ afterEach(async () => {
 });
 
 describe('Background extraction jobRunner', () => {
-  it('processes queued jobs strictly sequentially in FIFO order and sends push notifications', async () => {
+  it('processes heavy video jobs strictly sequentially in FIFO order and sends push notifications', async () => {
     const { store, rows } = createInMemoryStore();
     const executionLog: string[] = [];
-    let activeConcurrency = 0;
-    let maxConcurrency = 0;
+    let activeHeavyConcurrency = 0;
+    let maxHeavyConcurrency = 0;
     const pushes: Array<{ userId: string; payload: PushNotificationPayload }> = [];
 
     const deps: JobRunnerDeps = {
@@ -238,16 +266,16 @@ describe('Background extraction jobRunner', () => {
         pushes.push({ userId, payload });
       },
       runExtractionPipelineFn: async (input) => {
-        activeConcurrency += 1;
-        maxConcurrency = Math.max(maxConcurrency, activeConcurrency);
+        activeHeavyConcurrency += 1;
+        maxHeavyConcurrency = Math.max(maxHeavyConcurrency, activeHeavyConcurrency);
         executionLog.push(`start:${input.url}`);
         await new Promise((resolve) => setTimeout(resolve, 20));
         executionLog.push(`end:${input.url}`);
-        activeConcurrency -= 1;
+        activeHeavyConcurrency -= 1;
         return {
           status: 'ok',
-          extractor: 'jsonld',
-          sourceType: 'web',
+          extractor: 'ytdlp+ollama',
+          sourceType: 'youtube',
           sourceUrl: input.url ?? null,
           recipe: makeDraft(`Recipe for ${input.url}`),
         };
@@ -259,32 +287,105 @@ describe('Background extraction jobRunner', () => {
       householdId: 'hh-1',
       userId: 'u-1',
       sourceType: 'url',
-      sourceLabel: 'https://example.com/1',
-      payloadJson: JSON.stringify({ url: 'https://example.com/1' }),
+      sourceLabel: 'https://www.youtube.com/watch?v=1',
+      payloadJson: JSON.stringify({ url: 'https://www.youtube.com/watch?v=1' }),
     });
     await store.insertJob({
       id: 'job-2',
       householdId: 'hh-1',
       userId: 'u-1',
       sourceType: 'url',
-      sourceLabel: 'https://example.com/2',
-      payloadJson: JSON.stringify({ url: 'https://example.com/2' }),
+      sourceLabel: 'https://www.youtube.com/watch?v=2',
+      payloadJson: JSON.stringify({ url: 'https://www.youtube.com/watch?v=2' }),
     });
 
     await kickJobRunner(deps);
 
-    expect(maxConcurrency).toBe(1);
+    expect(maxHeavyConcurrency).toBe(1);
     expect(executionLog).toEqual([
-      'start:https://example.com/1',
-      'end:https://example.com/1',
-      'start:https://example.com/2',
-      'end:https://example.com/2',
+      'start:https://www.youtube.com/watch?v=1',
+      'end:https://www.youtube.com/watch?v=1',
+      'start:https://www.youtube.com/watch?v=2',
+      'end:https://www.youtube.com/watch?v=2',
     ]);
     expect(rows.get('job-1')?.status).toBe('completed');
     expect(rows.get('job-2')?.status).toBe('completed');
     expect(pushes).toHaveLength(2);
     expect(pushes[0]?.payload.url).toBe('/import?job=job-1');
     expect(pushes[1]?.payload.url).toBe('/import?job=job-2');
+  });
+
+  it('runs fast web URL jobs concurrently while a heavy video/upload job is blocked', async () => {
+    const { store, rows } = createInMemoryStore();
+    let releaseHeavy!: () => void;
+    const heavyGate = new Promise<void>((resolve) => {
+      releaseHeavy = resolve;
+    });
+    let heavyStartedResolve!: () => void;
+    const heavyStarted = new Promise<void>((resolve) => {
+      heavyStartedResolve = resolve;
+    });
+
+    const completionOrder: string[] = [];
+
+    const deps: JobRunnerDeps = {
+      store,
+      broadcastFn: () => undefined,
+      sendPushFn: async () => undefined,
+      runExtractionPipelineFn: async (input) => {
+        if (input.url?.includes('tiktok.com')) {
+          heavyStartedResolve();
+          await heavyGate;
+          completionOrder.push('heavy');
+          return {
+            status: 'ok',
+            extractor: 'ytdlp+whisper+ollama',
+            sourceType: 'tiktok',
+            sourceUrl: input.url,
+            recipe: makeDraft('TikTok Dish'),
+          };
+        }
+        completionOrder.push('fast');
+        return {
+          status: 'ok',
+          extractor: 'jsonld',
+          sourceType: 'web',
+          sourceUrl: input.url ?? null,
+          recipe: makeDraft('Blog Dish'),
+        };
+      },
+    };
+
+    await store.insertJob({
+      id: 'heavy-1',
+      householdId: 'hh-1',
+      userId: 'u-1',
+      sourceType: 'url',
+      sourceLabel: 'https://www.tiktok.com/@chef/video/1',
+      payloadJson: JSON.stringify({ url: 'https://www.tiktok.com/@chef/video/1' }),
+    });
+    await store.insertJob({
+      id: 'fast-1',
+      householdId: 'hh-1',
+      userId: 'u-1',
+      sourceType: 'url',
+      sourceLabel: 'https://preppykitchen.com/cake/',
+      payloadJson: JSON.stringify({ url: 'https://preppykitchen.com/cake/' }),
+    });
+
+    const runPromise = kickJobRunner(deps);
+    await heavyStarted;
+
+    // Wait briefly for the fast lane to finish while heavy lane is still gated
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rows.get('fast-1')?.status).toBe('completed');
+    expect(rows.get('heavy-1')?.status).toBe('running');
+
+    releaseHeavy();
+    await runPromise;
+
+    expect(rows.get('heavy-1')?.status).toBe('completed');
+    expect(completionOrder).toEqual(['fast', 'heavy']);
   });
 
   it('aborts an actively running job on cancelOrDismissJob and keeps status cancelled', async () => {
@@ -336,7 +437,7 @@ describe('Background extraction jobRunner', () => {
     expect(pushes).toHaveLength(0);
   });
 
-  it('recovers stale running jobs as failed and cleans orphaned temp upload files on startup', async () => {
+  it('auto-requeues interrupted running jobs once (retryCount 0 -> queued) and marks already-retried jobs failed', async () => {
     const tmpDir = await makeTempDir();
     const activeFile = path.join(tmpDir, 'active-upload.mp4');
     const orphanFile = path.join(tmpDir, 'orphan-upload.mp4');
@@ -348,16 +449,39 @@ describe('Background extraction jobRunner', () => {
 
     const { store, rows } = createInMemoryStore([
       {
-        id: 'stale-running',
+        id: 'stale-first-attempt',
         householdId: 'hh-1',
         userId: 'u-1',
         sourceType: 'url',
-        sourceLabel: 'https://example.com/interrupted',
-        payloadJson: JSON.stringify({ url: 'https://example.com/interrupted' }),
+        sourceLabel: 'https://example.com/first-try',
+        payloadJson: JSON.stringify({ url: 'https://example.com/first-try' }),
         status: 'running',
         stage: 'transcribe',
         percent: 30,
         message: 'Transcribing…',
+        tokensGenerated: 0,
+        model: null,
+        resultJson: null,
+        error: null,
+        createdAt: now,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      },
+      {
+        id: 'stale-second-attempt',
+        householdId: 'hh-1',
+        userId: 'u-1',
+        sourceType: 'url',
+        sourceLabel: 'https://example.com/second-try',
+        payloadJson: JSON.stringify({
+          url: 'https://example.com/second-try',
+          retryCount: 1,
+        }),
+        status: 'running',
+        stage: 'ollama',
+        percent: 50,
+        message: 'Extracting…',
         tokensGenerated: 0,
         model: null,
         resultJson: null,
@@ -414,8 +538,15 @@ describe('Background extraction jobRunner', () => {
 
     await recoverInterruptedJobs({ store, tmpUploadsDir: tmpDir });
 
-    expect(rows.get('stale-running')?.status).toBe('failed');
-    expect(rows.get('stale-running')?.error).toContain('Interrupted by server restart');
+    expect(rows.get('stale-first-attempt')?.status).toBe('queued');
+    expect(
+      parseJobPayload(rows.get('stale-first-attempt')!.payloadJson).retryCount,
+    ).toBe(1);
+
+    expect(rows.get('stale-second-attempt')?.status).toBe('failed');
+    expect(rows.get('stale-second-attempt')?.error).toContain(
+      'Interrupted by server restart',
+    );
     expect(rows.has('old-completed')).toBe(false);
 
     // Active upload preserved; orphan cleaned up
@@ -423,14 +554,71 @@ describe('Background extraction jobRunner', () => {
     await expect(fs.access(orphanFile)).rejects.toThrow();
   });
 
-  it('enqueues a job and immediately returns a queued summary', async () => {
-    const { store } = createInMemoryStore();
+  it('executes gluten_free background jobs, saves refined steps, and sends push notifications', async () => {
+    const { store, rows } = createInMemoryStore();
+    const pushes: PushNotificationPayload[] = [];
+
+    const deps: JobRunnerDeps = {
+      store,
+      broadcastFn: () => undefined,
+      sendPushFn: async (_uid, payload) => {
+        pushes.push(payload);
+      },
+      refineGlutenFreeStepsFn: async () => ({
+        steps: [
+          'Whisk GF 1-to-1 flour and let batter rest 10 minutes.',
+          'Bake until golden.',
+        ],
+        notes: 'Resting GF batter prevents grittiness.',
+        model: 'qwen2.5:3b',
+      }),
+    };
+
+    await store.insertJob({
+      id: 'gf-1',
+      householdId: 'hh-1',
+      userId: 'u-1',
+      sourceType: 'gluten_free',
+      sourceLabel: 'Gluten-Free: Pancakes',
+      payloadJson: JSON.stringify({
+        glutenFree: {
+          recipeId: '11111111-1111-1111-1111-111111111111',
+          title: 'Pancakes',
+          ingredients: [{ name: 'GF 1-to-1 flour' }],
+          steps: ['Whisk flour.', 'Cook.'],
+          changes: [{ original: 'flour', replacement: 'GF 1-to-1 flour' }],
+        },
+      }),
+    });
+
+    await kickJobRunner(deps);
+
+    const finished = rows.get('gf-1');
+    expect(finished?.status).toBe('completed');
+    const parsedResult = JSON.parse(finished!.resultJson!) as {
+      status: string;
+      sourceType: string;
+      steps: string[];
+      notes: string | null;
+      recipeId: string | null;
+    };
+    expect(parsedResult.status).toBe('ok');
+    expect(parsedResult.sourceType).toBe('gluten_free');
+    expect(parsedResult.steps).toHaveLength(2);
+    expect(parsedResult.notes).toContain('grittiness');
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]?.title).toBe('Gluten-Free Steps Ready!');
+  });
+
+  it('enqueues a url job and exposes sourceUrl on queued summary', async () => {
+    const { store, rows } = createInMemoryStore();
     const summary = await enqueueExtractionJob(
       {
+        id: 'url-job-1',
         householdId: 'hh-1',
         userId: 'u-1',
-        sourceType: 'text',
-        payload: { rawText: 'Crispy Garlic Chicken\n2 tbsp olive oil' },
+        sourceType: 'url',
+        payload: { url: 'https://preppykitchen.com/chocolate-cake/' },
       },
       {
         store,
@@ -438,16 +626,40 @@ describe('Background extraction jobRunner', () => {
         sendPushFn: async () => undefined,
         runExtractionPipelineFn: async () => ({
           status: 'ok',
-          extractor: 'ollama',
-          sourceType: 'manual',
-          sourceUrl: null,
-          recipe: makeDraft('Crispy Garlic Chicken'),
+          extractor: 'jsonld',
+          sourceType: 'web',
+          sourceUrl: 'https://preppykitchen.com/chocolate-cake/',
+          recipe: makeDraft('Chocolate Cake'),
         }),
       },
     );
 
-    expect(summary.sourceType).toBe('text');
-    expect(summary.sourceLabel).toBe('Crispy Garlic Chicken');
-    expect(summary.status).toBe('queued');
+    expect(summary.sourceType).toBe('url');
+    expect(summary.sourceUrl).toBe('https://preppykitchen.com/chocolate-cake/');
+    expect(toJobSummary(rows.get('url-job-1')!).sourceUrl).toBe(
+      'https://preppykitchen.com/chocolate-cake/',
+    );
+  });
+
+  it('deletes orphaned local images only when unreferenced', async () => {
+    const uploadsDir = await makeTempDir();
+    const orphanPath = path.join(uploadsDir, 'orphan.jpg');
+    const sharedPath = path.join(uploadsDir, 'shared.jpg');
+    await fs.writeFile(orphanPath, 'img');
+    await fs.writeFile(sharedPath, 'img');
+
+    const deletedOrphan = await deleteLocalImageIfUnused('orphan.jpg', {
+      uploadsDir,
+      countReferencesFn: async () => 0,
+    });
+    expect(deletedOrphan).toBe(true);
+    await expect(fs.access(orphanPath)).rejects.toThrow();
+
+    const deletedShared = await deleteLocalImageIfUnused('shared.jpg', {
+      uploadsDir,
+      countReferencesFn: async () => 2,
+    });
+    expect(deletedShared).toBe(false);
+    await expect(fs.access(sharedPath)).resolves.toBeUndefined();
   });
 });

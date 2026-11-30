@@ -26,6 +26,14 @@ export type SourceType = (typeof SOURCE_TYPES)[number];
 export const MEAL_TYPES = ['breakfast', 'lunch', 'dinner'] as const;
 export type MealType = (typeof MEAL_TYPES)[number];
 
+export const MEAL_CATEGORIES = [
+  'breakfast',
+  'lunch',
+  'dinner',
+  'dessert',
+] as const;
+export type MealCategory = (typeof MEAL_CATEGORIES)[number];
+
 export const ingredientSchema = z.object({
   id: z.string().min(1),
   quantity: z.number().finite().positive().nullable(),
@@ -57,11 +65,23 @@ export const recipeInputSchema = z.object({
   ingredients: z.array(ingredientSchema).default([]),
   steps: z.array(recipeStepSchema).default([]),
   tags: z.array(z.string().trim().min(1).max(50)).max(25).default([]),
+  folderIds: z.array(z.string().uuid()).max(50).optional(),
   isFavorite: z.boolean().default(false),
   notes: z.string().trim().max(5000).nullable().optional(),
 });
 
 export type RecipeInput = z.infer<typeof recipeInputSchema>;
+
+export interface FolderRecord {
+  id: string;
+  householdId: string;
+  name: string;
+  slug: string;
+  isSystem: boolean;
+  sortOrder: number;
+  recipeCount: number;
+  createdAt: string;
+}
 
 export interface RecipeRecord {
   id: string;
@@ -77,6 +97,7 @@ export interface RecipeRecord {
   ingredients: Ingredient[];
   steps: RecipeStep[];
   tags: string[];
+  folderIds: string[];
   isFavorite: boolean;
   notes: string | null;
   createdAt: string;

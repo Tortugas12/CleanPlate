@@ -1,4 +1,4 @@
-import type { AisleCategory, Ingredient, RecipeStep } from './types';
+import type { AisleCategory, Ingredient, MealCategory, RecipeStep } from './types';
 
 export interface ExtractedRecipeDraft {
   title: string;
@@ -8,6 +8,7 @@ export interface ExtractedRecipeDraft {
   ingredients: Ingredient[];
   steps: RecipeStep[];
   tags: string[];
+  mealCategory?: MealCategory | null;
   notes: string | null;
   remoteImageUrl: string | null;
 }
@@ -474,6 +475,40 @@ function extractTags(recipe: Record<string, unknown>): string[] {
   return Array.from(set).slice(0, 8);
 }
 
+function extractMealCategory(categoryField: unknown): MealCategory | null {
+  const values: string[] = [];
+  if (typeof categoryField === 'string') {
+    for (const part of categoryField.split(',')) {
+      const cleaned = decodeHtmlEntities(part).trim().toLowerCase();
+      if (cleaned) values.push(cleaned);
+    }
+  } else if (Array.isArray(categoryField)) {
+    for (const item of categoryField) {
+      if (typeof item === 'string') {
+        const cleaned = decodeHtmlEntities(item).trim().toLowerCase();
+        if (cleaned) values.push(cleaned);
+      }
+    }
+  }
+
+  for (const val of values) {
+    if (/\b(dessert|desserts|sweets?|pastry|pastries|baking|cake|cookie)\b/.test(val)) {
+      return 'dessert';
+    }
+    if (/\b(breakfast|brunch|morning)\b/.test(val)) {
+      return 'breakfast';
+    }
+    if (/\b(lunch|sandwich|sandwiches|salad|salads|soup|soups)\b/.test(val)) {
+      return 'lunch';
+    }
+    if (/\b(dinner|main course|main dish|main|entree|entrée|supper)\b/.test(val)) {
+      return 'dinner';
+    }
+  }
+
+  return null;
+}
+
 /**
  * Deterministically extracts a schema.org/Recipe from raw HTML JSON-LD blocks.
  * Returns null if no valid Recipe JSON-LD with ingredients and steps is found.
@@ -524,6 +559,7 @@ export function extractRecipeFromJsonLd(html: string): ExtractedRecipeDraft | nu
       ingredients,
       steps,
       tags: extractTags(recipeNode),
+      mealCategory: extractMealCategory(recipeNode.recipeCategory),
       notes:
         typeof recipeNode.description === 'string'
           ? decodeHtmlEntities(recipeNode.description).trim().slice(0, 500) || null

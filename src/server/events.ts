@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 
 export type SyncTopic =
   | 'recipes'
+  | 'folders'
   | 'pantry'
   | 'meal-plan'
   | 'groceries'
