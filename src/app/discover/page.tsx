@@ -199,12 +199,16 @@ function DiscoverSkeletonGrid({ count = 6 }: { count?: number }) {
   );
 }
 
-function getDiscoverImageSrc(imageUrl?: string): string | null {
+function getDiscoverImageSrc(
+  imageUrl?: string,
+  pageUrl?: string,
+): string | null {
   if (!imageUrl) return null;
   const trimmed = imageUrl.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-    return `/api/discover/image?url=${encodeURIComponent(trimmed)}`;
+    const refParam = pageUrl ? `&ref=${encodeURIComponent(pageUrl)}` : '';
+    return `/api/discover/image?url=${encodeURIComponent(trimmed)}${refParam}`;
   }
   return trimmed;
 }
@@ -220,20 +224,53 @@ function DiscoverResultCard({
   queuing: boolean;
   onQueueImport: (item: DiscoverCardItem) => void;
 }) {
-  const proxiedSrc = getDiscoverImageSrc(item.imageUrl);
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const showThumbnail = Boolean(proxiedSrc) && failedSrc !== proxiedSrc;
+  const proxiedSrc = getDiscoverImageSrc(item.imageUrl, item.url);
+  const [imgState, setImgState] = useState<{
+    baseSrc: string;
+    retried: boolean;
+    failed: boolean;
+  } | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, [proxiedSrc]);
+
+  const currentState =
+    proxiedSrc && imgState?.baseSrc === proxiedSrc ? imgState : null;
+  const showThumbnail = Boolean(proxiedSrc) && !currentState?.failed;
+  const effectiveImgSrc =
+    proxiedSrc && currentState?.retried ? `${proxiedSrc}&retry=1` : proxiedSrc;
+
+  function handleImgError() {
+    if (!proxiedSrc) return;
+    if (!currentState?.retried) {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        setImgState({ baseSrc: proxiedSrc, retried: true, failed: false });
+      }, 400);
+    } else {
+      setImgState({ baseSrc: proxiedSrc, retried: true, failed: true });
+    }
+  }
 
   return (
     <Card className="flex flex-col justify-between gap-4 hover:border-[#D95D39]/50 transition-colors">
       <div className="space-y-3">
         <div className="aspect-[16/10] w-full overflow-hidden rounded-xl cp-surface-muted border cp-border">
-          {showThumbnail && proxiedSrc ? (
+          {showThumbnail && effectiveImgSrc ? (
             <img
-              src={proxiedSrc}
+              src={effectiveImgSrc}
               alt={item.title}
               loading="lazy"
-              onError={() => setFailedSrc(proxiedSrc)}
+              onError={handleImgError}
               className="w-full h-full object-cover"
             />
           ) : (
@@ -472,37 +509,55 @@ export default function DiscoverPage() {
 
       if (data.mode === 'search') {
         setMode('search');
-        setItems(data.items ?? []);
+        const initialItems = data.items ?? [];
+        setItems(initialItems);
 
-        // Schedule a single silent background refresh when thumbnails are still enriching
+        // Bounded multi-poll loop while background thumbnail enrichment is still running
+        const hasMissingImages = initialItems.some((item) => !item.imageUrl);
         if (
           data.enriching &&
+          hasMissingImages &&
           opts?.allowEnrichRefresh &&
           opts.token !== undefined
         ) {
           const expectedToken = opts.token;
+          const MAX_ENRICH_POLLS = 5;
+          const ENRICH_POLL_INTERVAL_MS = 1500;
           clearEnrichTimer();
-          enrichTimerRef.current = window.setTimeout(() => {
-            if (requestTokenRef.current !== expectedToken) return;
-            void queryDiscover({
-              q: opts.q,
-              category: opts.category,
-              refresh: false,
-            })
-              .then((refreshed) => {
-                if (
-                  requestTokenRef.current !== expectedToken ||
-                  !refreshed ||
-                  (refreshed as { _ok?: boolean })._ok === false
-                ) {
-                  return;
-                }
-                if (refreshed.mode === 'search' && refreshed.items) {
-                  setItems(refreshed.items);
-                }
+
+          const schedulePoll = (attempt: number) => {
+            if (attempt > MAX_ENRICH_POLLS) return;
+            enrichTimerRef.current = window.setTimeout(() => {
+              enrichTimerRef.current = null;
+              if (requestTokenRef.current !== expectedToken) return;
+              void queryDiscover({
+                q: opts.q,
+                category: opts.category,
+                refresh: false,
               })
-              .catch(() => undefined);
-          }, 2000);
+                .then((refreshed) => {
+                  if (
+                    requestTokenRef.current !== expectedToken ||
+                    !refreshed ||
+                    (refreshed as { _ok?: boolean })._ok === false
+                  ) {
+                    return;
+                  }
+                  if (refreshed.mode === 'search' && refreshed.items) {
+                    setItems(refreshed.items);
+                    const stillMissing = refreshed.items.some(
+                      (item) => !item.imageUrl,
+                    );
+                    if (refreshed.enriching && stillMissing) {
+                      schedulePoll(attempt + 1);
+                    }
+                  }
+                })
+                .catch(() => undefined);
+            }, ENRICH_POLL_INTERVAL_MS);
+          };
+
+          schedulePoll(1);
         }
       } else {
         setMode('recommendations');

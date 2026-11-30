@@ -15,7 +15,9 @@ import {
   WheatOff,
 } from 'lucide-react';
 import {
+  clearGlutenFreeAdaptation,
   convertRecipeToGlutenFree,
+  hasGlutenFreeAdaptation,
   type GlutenFreeChange,
 } from '@/domain/glutenFree';
 import {
@@ -28,6 +30,11 @@ import {
 } from '@/domain/types';
 import { Button, Card, ErrorBanner } from '@/components/ui';
 import { useHouseholdSync } from '@/hooks/useHouseholdSync';
+import type {
+  GlutenFreeAddedIngredient,
+  GlutenFreeIngredientAdjustment,
+  GlutenFreeStepNote,
+} from '@/server/extract/glutenFreeRefine';
 import type { ExtractionJobSummary } from '@/server/extract/jobRunner';
 
 export interface RecipeFormInitialValues {
@@ -85,15 +92,9 @@ interface GfJobDetailResponse {
   result?: {
     status?: string;
     sourceType?: string;
-    steps?: string[];
-    ingredients?: Array<{
-      id?: string;
-      quantity: number | null;
-      unit: string | null;
-      name: string;
-      notes: string | null;
-      aisle?: string;
-    }>;
+    addedIngredients?: GlutenFreeAddedIngredient[];
+    ingredientAdjustments?: GlutenFreeIngredientAdjustment[];
+    stepNotes?: GlutenFreeStepNote[];
     prepMinutes?: number | null;
     cookMinutes?: number | null;
     adjustments?: string[];
@@ -101,14 +102,15 @@ interface GfJobDetailResponse {
   } | null;
 }
 
-function makeEmptyIngredient(): Ingredient {
+function makeEmptyIngredient(isGfAddition = false): Ingredient {
   return {
     id: `ing-${Math.random().toString(36).slice(2, 9)}`,
     quantity: null,
     unit: null,
     name: '',
     notes: null,
-    aisle: 'Other',
+    aisle: isGfAddition ? 'Pantry & Dry Goods' : 'Other',
+    ...(isGfAddition ? { isGfAddition: true } : {}),
   };
 }
 
@@ -118,6 +120,16 @@ function makeEmptyStep(order: number): RecipeStep {
     order,
     text: '',
   };
+}
+
+function ingredientHasGfMetadata(ing: Ingredient): boolean {
+  return Boolean(
+    ing.gfReplacement?.trim() ||
+      ing.gfQuantity != null ||
+      ing.gfUnit?.trim() ||
+      ing.gfNotes?.trim() ||
+      ing.isGfAddition,
+  );
 }
 
 export function RecipeForm({
@@ -184,7 +196,14 @@ export function RecipeForm({
     message: 'Queueing gluten-free AI refinement…',
   });
   const [gfAiNotice, setGfAiNotice] = useState<string | null>(null);
+  const [expandedGfIngIds, setExpandedGfIngIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [expandedGfStepIds, setExpandedGfStepIds] = useState<Set<string>>(
+    () => new Set(),
+  );
 
+  const hasGfAdaptation = hasGlutenFreeAdaptation({ ingredients, steps });
   const gfStorageKey = recipeId ? `cp:gfJob:${recipeId}` : 'cp:gfJob:draft';
 
   const loadFolders = useCallback(async () => {
@@ -260,34 +279,101 @@ export function RecipeForm({
         setGfJobId(null);
         setGfRefining(false);
 
-        if (
-          job.status === 'completed' &&
-          data.result?.steps &&
-          data.result.steps.length > 0
-        ) {
-          const refinedSteps = data.result.steps;
-          setSteps((prev) =>
-            refinedSteps.map((text, idx) => ({
-              id: prev[idx]?.id || `step-${idx + 1}`,
-              order: idx + 1,
-              text,
-            })),
-          );
+        if (job.status === 'completed' && data.result) {
+          const addedIngredients = Array.isArray(data.result.addedIngredients)
+            ? data.result.addedIngredients
+            : [];
+          const ingredientAdjustments = Array.isArray(
+            data.result.ingredientAdjustments,
+          )
+            ? data.result.ingredientAdjustments
+            : [];
+          const stepNotes = Array.isArray(data.result.stepNotes)
+            ? data.result.stepNotes
+            : [];
 
-          if (
-            Array.isArray(data.result.ingredients) &&
-            data.result.ingredients.length > 0
-          ) {
-            const refinedIngredients = data.result.ingredients;
-            setIngredients((prev) =>
-              refinedIngredients.map((item, idx) => ({
-                id: item.id || prev[idx]?.id || `ing-${idx + 1}`,
-                quantity: item.quantity,
-                unit: item.unit,
-                name: item.name,
-                notes: item.notes,
-                aisle: item.aisle || prev[idx]?.aisle || 'Other',
-              })),
+          if (ingredientAdjustments.length > 0 || addedIngredients.length > 0) {
+            setIngredients((prev) => {
+              const updated = prev.map((ing) => {
+                const matchedAdj = ingredientAdjustments.find((adj) => {
+                  if (adj.id && adj.id === ing.id) return true;
+                  const target = adj.matchName.trim().toLowerCase();
+                  if (!target) return false;
+                  return (
+                    ing.name.trim().toLowerCase() === target ||
+                    (ing.gfReplacement?.trim().toLowerCase() ?? '') === target
+                  );
+                });
+                if (!matchedAdj) return ing;
+                return {
+                  ...ing,
+                  ...(matchedAdj.gfReplacement?.trim()
+                    ? { gfReplacement: matchedAdj.gfReplacement.trim() }
+                    : {}),
+                  ...(matchedAdj.gfQuantity != null
+                    ? { gfQuantity: matchedAdj.gfQuantity }
+                    : {}),
+                  ...(matchedAdj.gfUnit?.trim()
+                    ? { gfUnit: matchedAdj.gfUnit.trim() }
+                    : {}),
+                  ...(matchedAdj.gfNotes?.trim()
+                    ? { gfNotes: matchedAdj.gfNotes.trim() }
+                    : {}),
+                };
+              });
+
+              const existingNames = new Set(
+                updated.flatMap((i) =>
+                  [i.name, i.gfReplacement]
+                    .filter((v): v is string => Boolean(v?.trim()))
+                    .map((v) => v.trim().toLowerCase()),
+                ),
+              );
+
+              const newRows: Ingredient[] = [];
+              for (const added of addedIngredients) {
+                const cleanName = added.name.trim();
+                if (!cleanName) continue;
+                const key = cleanName.toLowerCase();
+                if (existingNames.has(key)) continue;
+                existingNames.add(key);
+                newRows.push({
+                  id: `gf-add-${Math.random().toString(36).slice(2, 9)}`,
+                  quantity: added.quantity ?? null,
+                  unit: added.unit?.trim() || null,
+                  name: cleanName,
+                  notes: added.notes?.trim() || 'Added for gluten-free adaptation',
+                  aisle: added.aisle || 'Pantry & Dry Goods',
+                  isGfAddition: true,
+                });
+              }
+
+              return [...updated, ...newRows];
+            });
+          }
+
+          if (stepNotes.length > 0) {
+            setSteps((prev) =>
+              prev.map((step, idx) => {
+                const matchedNotes = stepNotes
+                  .filter((sn) => sn.stepNumber === idx + 1 && sn.note.trim())
+                  .map((sn) => sn.note.trim());
+                if (matchedNotes.length === 0) return step;
+                let nextNote = step.gfNote?.trim() || '';
+                for (const noteText of matchedNotes) {
+                  if (!nextNote) {
+                    nextNote = noteText;
+                  } else if (
+                    !nextNote.toLowerCase().includes(noteText.toLowerCase())
+                  ) {
+                    nextNote = `${nextNote} ${noteText}`;
+                  }
+                }
+                return {
+                  ...step,
+                  gfNote: nextNote.slice(0, 1000),
+                };
+              }),
             );
           }
 
@@ -308,13 +394,13 @@ export function RecipeForm({
           }
 
           if (data.result.notes) {
-            const gfNote = data.result.notes.trim();
-            if (gfNote) {
+            const gfTip = data.result.notes.trim();
+            if (gfTip) {
               setNotes((prev) => {
-                if (prev.includes(gfNote)) return prev;
+                if (prev.includes(gfTip)) return prev;
                 return prev.trim()
-                  ? `${prev.trim()}\n\nGluten-Free Tip: ${gfNote}`
-                  : `Gluten-Free Tip: ${gfNote}`;
+                  ? `${prev.trim()}\n\nGluten-Free Tip: ${gfTip}`
+                  : `Gluten-Free Tip: ${gfTip}`;
               });
             }
           }
@@ -333,8 +419,27 @@ export function RecipeForm({
                   aiRefined: true,
                 },
           );
+
+          const appliedParts: string[] = [];
+          if (addedIngredients.length > 0) {
+            appliedParts.push(
+              `${addedIngredients.length} GF ${addedIngredients.length === 1 ? 'addition' : 'additions'}`,
+            );
+          }
+          if (ingredientAdjustments.length > 0) {
+            appliedParts.push(
+              `${ingredientAdjustments.length} ingredient ${ingredientAdjustments.length === 1 ? 'adjustment' : 'adjustments'}`,
+            );
+          }
+          if (stepNotes.length > 0) {
+            appliedParts.push(
+              `${stepNotes.length} step ${stepNotes.length === 1 ? 'note' : 'notes'}`,
+            );
+          }
           setGfAiNotice(
-            'Gluten-free ratios, timings, and steps refined by local AI and applied below.',
+            appliedParts.length > 0
+              ? `Local AI applied ${appliedParts.join(', ')} below (original recipe preserved).`
+              : 'Gluten-free ratios, timings, and notes checked by local AI.',
           );
           void fetch(`/api/extract/jobs/${jobId}`, { method: 'DELETE' }).catch(
             () => undefined,
@@ -466,8 +571,31 @@ export function RecipeForm({
     setGfAiNotice(null);
   }
 
+  function handleClearGlutenFree() {
+    const currentTags = tagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const cleared = clearGlutenFreeAdaptation({
+      ingredients,
+      steps,
+      tags: currentTags,
+    });
+    setIngredients(
+      cleared.ingredients.length > 0
+        ? cleared.ingredients
+        : [makeEmptyIngredient()],
+    );
+    setSteps(cleared.steps.length > 0 ? cleared.steps : [makeEmptyStep(1)]);
+    setTagsText(cleared.tags.join(', '));
+    setExpandedGfIngIds(new Set());
+    setExpandedGfStepIds(new Set());
+    setGfSnapshot(null);
+    setGfSummary(null);
+    setGfAiNotice(null);
+  }
+
   async function handleAiRefineGlutenFree() {
-    if (!gfSummary) return;
     const validSteps = steps.map((s) => s.text.trim()).filter(Boolean);
     const validIngredients = ingredients
       .filter((i) => i.name.trim().length > 0)
@@ -478,12 +606,25 @@ export function RecipeForm({
         name: i.name.trim(),
         notes: i.notes,
         aisle: i.aisle,
+        ...(i.gfReplacement?.trim()
+          ? { gfReplacement: i.gfReplacement.trim() }
+          : {}),
       }));
 
     if (validSteps.length === 0 || validIngredients.length === 0) {
       setGfAiNotice('Add at least one ingredient and step before refining.');
       return;
     }
+
+    const derivedChanges: GlutenFreeChange[] =
+      gfSummary && gfSummary.changes.length > 0
+        ? gfSummary.changes
+        : ingredients
+            .filter((i) => i.name.trim() && i.gfReplacement?.trim())
+            .map((i) => ({
+              original: i.name.trim(),
+              replacement: i.gfReplacement!.trim(),
+            }));
 
     const parsedPrep = prepMinutes.trim() ? Number(prepMinutes) : null;
     const parsedCook = cookMinutes.trim() ? Number(cookMinutes) : null;
@@ -515,7 +656,7 @@ export function RecipeForm({
               : null,
           ingredients: validIngredients,
           steps: validSteps,
-          changes: gfSummary.changes,
+          changes: derivedChanges,
         }),
       });
 
@@ -562,6 +703,15 @@ export function RecipeForm({
     );
   }
 
+  function toggleGfIngredientPanel(id: string) {
+    setExpandedGfIngIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   function removeIngredient(idx: number) {
     setIngredients((prev) =>
       prev.length <= 1 ? [makeEmptyIngredient()] : prev.filter((_, i) => i !== idx),
@@ -572,6 +722,31 @@ export function RecipeForm({
     setSteps((prev) =>
       prev.map((step, i) => (i === idx ? { ...step, text } : step)),
     );
+  }
+
+  function updateStepGfNote(idx: number, gfNote: string) {
+    setSteps((prev) =>
+      prev.map((step, i) =>
+        i === idx ? { ...step, gfNote: gfNote || null } : step,
+      ),
+    );
+  }
+
+  function openStepGfNote(stepId: string) {
+    setExpandedGfStepIds((prev) => {
+      const next = new Set(prev);
+      next.add(stepId);
+      return next;
+    });
+  }
+
+  function closeStepGfNote(idx: number, stepId: string) {
+    updateStepGfNote(idx, '');
+    setExpandedGfStepIds((prev) => {
+      const next = new Set(prev);
+      next.delete(stepId);
+      return next;
+    });
   }
 
   function moveStep(idx: number, dir: -1 | 1) {
@@ -606,17 +781,44 @@ export function RecipeForm({
       return;
     }
 
-    const cleanedIngredients = ingredients
-      .map((ing) => ({
-        ...ing,
-        name: ing.name.trim(),
-        unit: ing.unit?.trim() || null,
-        notes: ing.notes?.trim() || null,
-      }))
+    const cleanedIngredients: Ingredient[] = ingredients
+      .map((ing) => {
+        const gfReplacement = ing.gfReplacement?.trim() || null;
+        const gfUnit = ing.gfUnit?.trim() || null;
+        const gfNotes = ing.gfNotes?.trim() || null;
+        const gfQuantity =
+          ing.gfQuantity != null &&
+          Number.isFinite(ing.gfQuantity) &&
+          ing.gfQuantity > 0
+            ? ing.gfQuantity
+            : null;
+
+        return {
+          id: ing.id,
+          quantity: ing.quantity,
+          unit: ing.unit?.trim() || null,
+          name: ing.name.trim(),
+          notes: ing.notes?.trim() || null,
+          aisle: ing.aisle,
+          ...(gfReplacement ? { gfReplacement } : {}),
+          ...(gfQuantity != null ? { gfQuantity } : {}),
+          ...(gfUnit ? { gfUnit } : {}),
+          ...(gfNotes ? { gfNotes } : {}),
+          ...(ing.isGfAddition ? { isGfAddition: true } : {}),
+        };
+      })
       .filter((ing) => ing.name.length > 0);
 
-    const cleanedSteps = steps
-      .map((s) => ({ ...s, text: s.text.trim() }))
+    const cleanedSteps: RecipeStep[] = steps
+      .map((s) => {
+        const gfNote = s.gfNote?.trim() || null;
+        return {
+          id: s.id,
+          order: s.order,
+          text: s.text.trim(),
+          ...(gfNote ? { gfNote } : {}),
+        };
+      })
       .filter((s) => s.text.length > 0)
       .map((s, i) => ({ ...s, order: i + 1 }));
 
@@ -678,19 +880,52 @@ export function RecipeForm({
           <div>
             <p className="text-sm font-bold cp-ink">Dietary Adaptation</p>
             <p className="text-xs sm:text-sm cp-ink-muted">
-              Instantly swap common wheat &amp; gluten ingredients to 1:1
-              gluten-free equivalents.
+              Add non-destructive 1:1 gluten-free swaps &amp; step notes while
+              preserving the original recipe.
             </p>
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleConvertGlutenFree}
-            disabled={gfRefining || saving}
-          >
-            <WheatOff className="w-4 h-4 cp-accent-text" />
-            Convert to Gluten-Free
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleConvertGlutenFree}
+              disabled={gfRefining || saving}
+            >
+              <WheatOff className="w-4 h-4 cp-gf-text" />
+              Convert to Gluten-Free
+            </Button>
+            {hasGfAdaptation && !gfSummary ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleAiRefineGlutenFree()}
+                disabled={gfRefining || saving}
+              >
+                {gfRefining ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Refining…
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4 cp-gf-text" />
+                    Refine with AI
+                  </>
+                )}
+              </Button>
+            ) : null}
+            {hasGfAdaptation ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleClearGlutenFree}
+                disabled={gfRefining || saving}
+              >
+                <RotateCcw className="w-4 h-4" />
+                Clear GF Adaptation
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         {gfSummary ? (
@@ -1045,90 +1280,263 @@ export function RecipeForm({
 
       {/* Ingredients */}
       <Card className="space-y-4">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-bold cp-ink">
             Ingredients ({ingredients.length})
           </h2>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setIngredients((prev) => [...prev, makeEmptyIngredient()])}
-          >
-            <Plus className="w-4 h-4" />
-            Add Ingredient
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                setIngredients((prev) => [...prev, makeEmptyIngredient(true)])
+              }
+            >
+              <WheatOff className="w-4 h-4 cp-gf-text" />
+              Add GF Ingredient
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                setIngredients((prev) => [...prev, makeEmptyIngredient()])
+              }
+            >
+              <Plus className="w-4 h-4" />
+              Add Ingredient
+            </Button>
+          </div>
         </div>
 
         <div className="space-y-3">
-          {ingredients.map((ing, idx) => (
-            <div
-              key={ing.id}
-              className="p-3 rounded-xl cp-surface-muted border cp-border grid grid-cols-12 gap-2 items-center"
-            >
-              <input
-                type="number"
-                step="any"
-                min="0"
-                aria-label="Quantity"
-                value={ing.quantity ?? ''}
-                onChange={(e) => {
-                  const val = e.target.value.trim();
-                  const num = val ? Number(val) : null;
-                  updateIngredient(idx, {
-                    quantity: num !== null && Number.isFinite(num) && num > 0 ? num : null,
-                  });
-                }}
-                placeholder="Qty"
-                className="col-span-4 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
-              />
-              <input
-                type="text"
-                aria-label="Unit"
-                value={ing.unit ?? ''}
-                onChange={(e) => updateIngredient(idx, { unit: e.target.value || null })}
-                placeholder="Unit"
-                className="col-span-4 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
-              />
-              <select
-                aria-label="Aisle"
-                value={ing.aisle}
-                onChange={(e) => updateIngredient(idx, { aisle: e.target.value })}
-                className="col-span-4 sm:col-span-2 min-h-[44px] px-2 rounded-lg border cp-border cp-surface cp-ink text-sm"
+          {ingredients.map((ing, idx) => {
+            const hasGfFields = ingredientHasGfMetadata(ing);
+            const showGfPanel = hasGfFields || expandedGfIngIds.has(ing.id);
+
+            return (
+              <div
+                key={ing.id}
+                className={`p-3 rounded-xl border space-y-2.5 ${
+                  ing.isGfAddition
+                    ? 'cp-gf-note'
+                    : 'cp-surface-muted cp-border'
+                }`}
               >
-                {AISLE_CATEGORIES.map((aisle) => (
-                  <option key={aisle} value={aisle}>
-                    {aisle}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                aria-label="Ingredient name"
-                value={ing.name}
-                onChange={(e) => updateIngredient(idx, { name: e.target.value })}
-                placeholder="Ingredient name (e.g. chicken thighs)"
-                className="col-span-10 sm:col-span-3 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm font-medium"
-              />
-              <input
-                type="text"
-                aria-label="Prep notes"
-                value={ing.notes ?? ''}
-                onChange={(e) =>
-                  updateIngredient(idx, { notes: e.target.value || null })
-                }
-                placeholder="Notes (e.g. diced)"
-                className="col-span-10 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
-              />
-              <button
-                type="button"
-                aria-label="Remove ingredient"
-                onClick={() => removeIngredient(idx)}
-                className="col-span-2 sm:col-span-1 min-h-[44px] flex items-center justify-center rounded-lg hover:bg-black/10 cp-ink-muted cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
+                {ing.isGfAddition ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold cp-gf-badge">
+                      <WheatOff className="w-3 h-3" />
+                      GF Added (shown only in Gluten-Free view)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateIngredient(idx, { isGfAddition: false })
+                      }
+                      className="text-xs font-semibold cp-gf-text hover:underline cursor-pointer"
+                    >
+                      Make regular ingredient
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-12 gap-2 items-center">
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    aria-label="Quantity"
+                    value={ing.quantity ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      const num = val ? Number(val) : null;
+                      updateIngredient(idx, {
+                        quantity:
+                          num !== null && Number.isFinite(num) && num > 0
+                            ? num
+                            : null,
+                      });
+                    }}
+                    placeholder="Qty"
+                    className="col-span-4 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Unit"
+                    value={ing.unit ?? ''}
+                    onChange={(e) =>
+                      updateIngredient(idx, { unit: e.target.value || null })
+                    }
+                    placeholder="Unit"
+                    className="col-span-4 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
+                  />
+                  <select
+                    aria-label="Aisle"
+                    value={ing.aisle}
+                    onChange={(e) =>
+                      updateIngredient(idx, { aisle: e.target.value })
+                    }
+                    className="col-span-4 sm:col-span-2 min-h-[44px] px-2 rounded-lg border cp-border cp-surface cp-ink text-sm"
+                  >
+                    {AISLE_CATEGORIES.map((aisle) => (
+                      <option key={aisle} value={aisle}>
+                        {aisle}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="Ingredient name"
+                    value={ing.name}
+                    onChange={(e) =>
+                      updateIngredient(idx, { name: e.target.value })
+                    }
+                    placeholder={
+                      ing.isGfAddition
+                        ? 'GF ingredient (e.g. xanthan gum)'
+                        : 'Ingredient name (e.g. chicken thighs)'
+                    }
+                    className="col-span-10 sm:col-span-3 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm font-medium"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Prep notes"
+                    value={ing.notes ?? ''}
+                    onChange={(e) =>
+                      updateIngredient(idx, { notes: e.target.value || null })
+                    }
+                    placeholder="Notes (e.g. diced)"
+                    className="col-span-10 sm:col-span-2 min-h-[44px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Remove ingredient"
+                    onClick={() => removeIngredient(idx)}
+                    className="col-span-2 sm:col-span-1 min-h-[44px] flex items-center justify-center rounded-lg hover:bg-black/10 cp-ink-muted cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {!ing.isGfAddition ? (
+                  showGfPanel ? (
+                    <div className="p-2.5 rounded-lg cp-gf-note space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 text-xs font-bold cp-gf-text">
+                          <WheatOff className="w-3.5 h-3.5" />
+                          Gluten-Free Swap / Ratio Override
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateIngredient(idx, {
+                                isGfAddition: true,
+                                gfReplacement: null,
+                                gfQuantity: null,
+                                gfUnit: null,
+                                gfNotes: null,
+                              })
+                            }
+                            className="text-xs font-semibold cp-gf-text hover:underline cursor-pointer"
+                          >
+                            Mark as GF Added
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateIngredient(idx, {
+                                gfReplacement: null,
+                                gfQuantity: null,
+                                gfUnit: null,
+                                gfNotes: null,
+                              });
+                              setExpandedGfIngIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(ing.id);
+                                return next;
+                              });
+                            }}
+                            className="text-xs font-semibold cp-ink-muted hover:cp-ink cursor-pointer"
+                          >
+                            Clear GF
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-12 gap-2">
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          aria-label="GF quantity override"
+                          value={ing.gfQuantity ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value.trim();
+                            const num = val ? Number(val) : null;
+                            updateIngredient(idx, {
+                              gfQuantity:
+                                num !== null && Number.isFinite(num) && num > 0
+                                  ? num
+                                  : null,
+                            });
+                          }}
+                          placeholder="GF Qty"
+                          className="col-span-4 sm:col-span-2 min-h-[38px] px-2 rounded-lg border cp-border cp-surface cp-ink text-xs sm:text-sm"
+                        />
+                        <input
+                          type="text"
+                          aria-label="GF unit override"
+                          value={ing.gfUnit ?? ''}
+                          onChange={(e) =>
+                            updateIngredient(idx, {
+                              gfUnit: e.target.value || null,
+                            })
+                          }
+                          placeholder="GF Unit"
+                          className="col-span-8 sm:col-span-2 min-h-[38px] px-2 rounded-lg border cp-border cp-surface cp-ink text-xs sm:text-sm"
+                        />
+                        <input
+                          type="text"
+                          aria-label="GF replacement name"
+                          value={ing.gfReplacement ?? ''}
+                          onChange={(e) =>
+                            updateIngredient(idx, {
+                              gfReplacement: e.target.value || null,
+                            })
+                          }
+                          placeholder="GF replacement (e.g. 1:1 gluten-free baking flour)"
+                          className="col-span-12 sm:col-span-4 min-h-[38px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-xs sm:text-sm font-medium"
+                        />
+                        <input
+                          type="text"
+                          aria-label="GF ingredient note"
+                          value={ing.gfNotes ?? ''}
+                          onChange={(e) =>
+                            updateIngredient(idx, {
+                              gfNotes: e.target.value || null,
+                            })
+                          }
+                          placeholder="GF note (e.g. +1/4 cup for hydration)"
+                          className="col-span-12 sm:col-span-4 min-h-[38px] px-2.5 rounded-lg border cp-border cp-surface cp-ink text-xs sm:text-sm"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => toggleGfIngredientPanel(ing.id)}
+                        className="inline-flex items-center gap-1 text-xs font-semibold cp-gf-text hover:underline cursor-pointer"
+                      >
+                        <WheatOff className="w-3 h-3" />
+                        + GF swap
+                      </button>
+                    </div>
+                  )
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </Card>
 
@@ -1148,50 +1556,96 @@ export function RecipeForm({
           </Button>
         </div>
 
-        <div className="space-y-3">
-          {steps.map((step, idx) => (
-            <div key={step.id} className="flex items-start gap-2">
-              <span className="w-8 h-8 rounded-full cp-accent-soft font-bold text-sm flex items-center justify-center shrink-0 mt-2">
-                {idx + 1}
-              </span>
-              <textarea
-                rows={3}
-                aria-label={`Step ${idx + 1}`}
-                value={step.text}
-                onChange={(e) => updateStep(idx, e.target.value)}
-                placeholder="Describe this cooking step clearly..."
-                className="flex-1 p-3 rounded-xl border cp-border cp-surface cp-ink text-base leading-relaxed"
-              />
-              <div className="flex flex-col gap-1 shrink-0">
-                <button
-                  type="button"
-                  aria-label="Move step up"
-                  disabled={idx === 0}
-                  onClick={() => moveStep(idx, -1)}
-                  className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center disabled:opacity-30 hover:bg-[var(--cp-surface-muted)] cursor-pointer"
-                >
-                  <ArrowUp className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Move step down"
-                  disabled={idx === steps.length - 1}
-                  onClick={() => moveStep(idx, 1)}
-                  className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center disabled:opacity-30 hover:bg-[var(--cp-surface-muted)] cursor-pointer"
-                >
-                  <ArrowDown className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Remove step"
-                  onClick={() => removeStep(idx)}
-                  className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center hover:bg-black/10 cp-ink-muted cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+        <div className="space-y-4">
+          {steps.map((step, idx) => {
+            const showStepGfNote =
+              Boolean(step.gfNote && step.gfNote.length > 0) ||
+              expandedGfStepIds.has(step.id);
+
+            return (
+              <div key={step.id} className="flex items-start gap-2">
+                <span className="w-8 h-8 rounded-full cp-accent-soft font-bold text-sm flex items-center justify-center shrink-0 mt-2">
+                  {idx + 1}
+                </span>
+                <div className="flex-1 min-w-0 space-y-2">
+                  <textarea
+                    rows={3}
+                    aria-label={`Step ${idx + 1}`}
+                    value={step.text}
+                    onChange={(e) => updateStep(idx, e.target.value)}
+                    placeholder="Describe this cooking step clearly..."
+                    className="w-full p-3 rounded-xl border cp-border cp-surface cp-ink text-base leading-relaxed"
+                  />
+                  {showStepGfNote ? (
+                    <div className="p-2.5 rounded-xl cp-gf-note space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor={`step-gf-${step.id}`}
+                          className="inline-flex items-center gap-1 text-xs font-bold cp-gf-text"
+                        >
+                          <WheatOff className="w-3.5 h-3.5" />
+                          Step {idx + 1} GF Note
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => closeStepGfNote(idx, step.id)}
+                          className="text-xs font-semibold cp-ink-muted hover:cp-ink cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                      <textarea
+                        id={`step-gf-${step.id}`}
+                        rows={2}
+                        aria-label={`Step ${idx + 1} Gluten-Free note`}
+                        value={step.gfNote ?? ''}
+                        onChange={(e) => updateStepGfNote(idx, e.target.value)}
+                        placeholder="Gluten-free modification note (e.g. whisk in 1/2 tsp xanthan gum and let batter rest 15 minutes)..."
+                        className="w-full p-2.5 rounded-lg border cp-border cp-surface cp-ink text-sm leading-relaxed"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => openStepGfNote(step.id)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold cp-gf-text hover:underline cursor-pointer"
+                    >
+                      <WheatOff className="w-3 h-3" />
+                      + Add GF note
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label="Move step up"
+                    disabled={idx === 0}
+                    onClick={() => moveStep(idx, -1)}
+                    className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center disabled:opacity-30 hover:bg-[var(--cp-surface-muted)] cursor-pointer"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Move step down"
+                    disabled={idx === steps.length - 1}
+                    onClick={() => moveStep(idx, 1)}
+                    className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center disabled:opacity-30 hover:bg-[var(--cp-surface-muted)] cursor-pointer"
+                  >
+                    <ArrowDown className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Remove step"
+                    onClick={() => removeStep(idx)}
+                    className="w-9 h-9 rounded-lg border cp-border flex items-center justify-center hover:bg-black/10 cp-ink-muted cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Card>
 

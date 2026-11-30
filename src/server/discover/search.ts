@@ -197,6 +197,8 @@ const TRACKING_PARAM_EXACT = new Set([
 ]);
 
 const CACHE_MAX_ENTRIES = 100;
+const PAGE_META_CACHE_MAX_ENTRIES = 500;
+const PAGE_META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const PRESET_TTL_MS = 30 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const DDG_MIN_INTERVAL_MS = 1500;
@@ -205,8 +207,8 @@ const BRAVE_TIMEOUT_MS = 8000;
 const DDG_TIMEOUT_MS = 10000;
 const ENRICH_CONCURRENCY = 8;
 const ENRICH_MAX_ITEMS = 15;
-const ENRICH_TIMEOUT_MS = 2500;
-const ENRICH_OVERALL_TIMEOUT_MS = 3500;
+const ENRICH_TIMEOUT_MS = 4500;
+const ENRICH_OVERALL_TIMEOUT_MS = 7500;
 const ENRICH_FAST_BUDGET_MS = 600;
 const ENRICH_MAX_BYTES = 256 * 1024;
 
@@ -216,7 +218,16 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+interface PageMetaCacheEntry {
+  imageUrl: string | null;
+  hasRecipeSchema: boolean;
+  hasItemListSchema: boolean;
+  pageTitle: string | null;
+  expiresAt: number;
+}
+
 const searchCache = new Map<string, CacheEntry>();
+const pageMetaCache = new Map<string, PageMetaCacheEntry>();
 const inFlightEnrichments = new Map<string, Promise<void>>();
 let ddgQueue: Promise<void> = Promise.resolve();
 let lastDdgRequestAt = 0;
@@ -225,8 +236,36 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function getCachedPageMeta(normalizedUrl: string): PageMetaCacheEntry | null {
+  const entry = pageMetaCache.get(normalizedUrl);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    pageMetaCache.delete(normalizedUrl);
+    return null;
+  }
+  pageMetaCache.delete(normalizedUrl);
+  pageMetaCache.set(normalizedUrl, entry);
+  return entry;
+}
+
+function setCachedPageMeta(
+  normalizedUrl: string,
+  entry: PageMetaCacheEntry,
+): void {
+  if (pageMetaCache.has(normalizedUrl)) {
+    pageMetaCache.delete(normalizedUrl);
+  } else if (pageMetaCache.size >= PAGE_META_CACHE_MAX_ENTRIES) {
+    const oldestKey = pageMetaCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      pageMetaCache.delete(oldestKey);
+    }
+  }
+  pageMetaCache.set(normalizedUrl, entry);
+}
+
 export function resetDiscoverCacheAndPacingForTests(): void {
   searchCache.clear();
+  pageMetaCache.clear();
   inFlightEnrichments.clear();
   ddgQueue = Promise.resolve();
   lastDdgRequestAt = 0;
@@ -516,9 +555,9 @@ export function mapSearxngResults(
     };
     if (typeof row.title === 'string' && typeof row.url === 'string') {
       const candidateImg =
-        toValidHttpUrl(row.img_src) ??
-        toValidHttpUrl(row.thumbnail_src) ??
-        toValidHttpUrl(row.thumbnail);
+        toValidHttpUrl(row.img_src, row.url) ??
+        toValidHttpUrl(row.thumbnail_src, row.url) ??
+        toValidHttpUrl(row.thumbnail, row.url);
       mapped.push({
         title: row.title,
         url: row.url,
@@ -642,7 +681,13 @@ function extractHtmlMetaImage(
   html: string,
   pageUrl: string,
 ): string | null {
-  const metaKeys = ['og:image', 'twitter:image', 'twitter:image:src'];
+  const metaKeys = [
+    'og:image:secure_url',
+    'og:image:url',
+    'og:image',
+    'twitter:image',
+    'twitter:image:src',
+  ];
   for (const key of metaKeys) {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const patterns = [
@@ -664,6 +709,20 @@ function extractHtmlMetaImage(
       }
     }
   }
+
+  const linkPatterns = [
+    /<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/i,
+    /<link[^>]+href=["']([^"']+)["'][^>]+rel=["']image_src["']/i,
+  ];
+  for (const pattern of linkPatterns) {
+    const match = pattern.exec(html);
+    if (match?.[1]) {
+      const decoded = decodeJsonLdEntities(match[1]).trim();
+      const valid = toValidHttpUrl(decoded, pageUrl);
+      if (valid) return valid;
+    }
+  }
+
   return null;
 }
 
@@ -699,7 +758,7 @@ export function extractRecipeMetadataFromHtml(
       const parsed: unknown = JSON.parse(rawJson);
       inspectJsonLdNode(parsed, effectiveBaseUrl, jsonLdState);
     } catch {
-      // Truncated or malformed JSON-LD in bounded 64KB chunk; ignore gracefully
+      // Truncated or malformed JSON-LD in bounded chunk; ignore gracefully
     }
   }
 
@@ -716,12 +775,13 @@ export function extractRecipeMetadataFromHtml(
 
 function shouldStopEnrichRead(html: string): boolean {
   const hasMetaImage =
-    /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/i.test(
+    /<meta[^>]+(?:property|name)=["'](?:og:image(?::(?:secure_url|url))?|twitter:image(?::src)?)["']/i.test(
       html,
     ) ||
-    /<meta[^>]+content=["'][^"']+["'][^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/i.test(
+    /<meta[^>]+content=["'][^"']+["'][^>]+(?:property|name)=["'](?:og:image(?::(?:secure_url|url))?|twitter:image(?::src)?)["']/i.test(
       html,
-    );
+    ) ||
+    /<link[^>]+rel=["']image_src["']/i.test(html);
   if (!hasMetaImage) return false;
 
   const ldJsonBlockRegex =
@@ -753,6 +813,9 @@ function shouldStopEnrichRead(html: string): boolean {
 export async function enrichSearchResults(
   items: DiscoverResultItem[],
   fetchFn: typeof fetch = fetch,
+  options?: {
+    onProgress?: (partialItems: DiscoverResultItem[]) => void;
+  },
 ): Promise<DiscoverResultItem[]> {
   if (items.length === 0) return items;
 
@@ -768,6 +831,39 @@ export async function enrichSearchResults(
     drop: false,
     originalIndex: idx,
   }));
+
+  const emitProgress = () => {
+    if (!options?.onProgress) return;
+    const partial = enrichedMeta
+      .filter((e) => !e.drop)
+      .map((e) => e.item);
+    options.onProgress(partial);
+  };
+
+  const applyMetaToEntry = (
+    entry: (typeof enrichedMeta)[number],
+    meta: PageRecipeMetadata,
+  ): void => {
+    if (
+      !meta.hasRecipeSchema &&
+      (meta.hasItemListSchema ||
+        (meta.pageTitle &&
+          isListicleOrRoundup(meta.pageTitle, entry.item.url)))
+    ) {
+      entry.drop = true;
+      emitProgress();
+      return;
+    }
+
+    entry.hasRecipeSchema = meta.hasRecipeSchema;
+    if (meta.imageUrl) {
+      entry.item = {
+        ...entry.item,
+        imageUrl: meta.imageUrl,
+      };
+      emitProgress();
+    }
+  };
 
   const overallController = new AbortController();
   const overallTimer = setTimeout(() => {
@@ -786,6 +882,12 @@ export async function enrichSearchResults(
 
       if (entry.item.domain === 'themealdb.com') {
         entry.hasRecipeSchema = true;
+        continue;
+      }
+
+      const cachedMeta = getCachedPageMeta(entry.item.normalizedUrl);
+      if (cachedMeta) {
+        applyMetaToEntry(entry, cachedMeta);
         continue;
       }
 
@@ -825,23 +927,12 @@ export async function enrichSearchResults(
         );
         const meta = extractRecipeMetadataFromHtml(html, finalUrl.toString());
 
-        if (
-          !meta.hasRecipeSchema &&
-          (meta.hasItemListSchema ||
-            (meta.pageTitle &&
-              isListicleOrRoundup(meta.pageTitle, entry.item.url)))
-        ) {
-          entry.drop = true;
-          continue;
-        }
+        setCachedPageMeta(entry.item.normalizedUrl, {
+          ...meta,
+          expiresAt: Date.now() + PAGE_META_CACHE_TTL_MS,
+        });
 
-        entry.hasRecipeSchema = meta.hasRecipeSchema;
-        if (meta.imageUrl) {
-          entry.item = {
-            ...entry.item,
-            imageUrl: meta.imageUrl,
-          };
-        }
+        applyMetaToEntry(entry, meta);
       } catch {
         failedCount++;
         // Keep original search item if enrichment times out or fails
@@ -1129,7 +1220,15 @@ export async function searchRecipes(options: {
 
     let enrichPromise = inFlightEnrichments.get(cacheKey);
     if (!enrichPromise) {
-      enrichPromise = enrichSearchResults(rawItems, fetchFn)
+      enrichPromise = enrichSearchResults(rawItems, fetchFn, {
+        onProgress: (partialItems) => {
+          setCachedEntry(cacheKey, {
+            items: partialItems,
+            provider,
+            expiresAt: Date.now() + ttlMs,
+          });
+        },
+      })
         .then((enriched) => {
           setCachedEntry(cacheKey, {
             items: enriched,

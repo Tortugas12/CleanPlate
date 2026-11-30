@@ -15,6 +15,7 @@ import {
   Plus,
   ShoppingCart,
   Trash2,
+  WheatOff,
 } from 'lucide-react';
 import {
   Button,
@@ -24,6 +25,10 @@ import {
 } from '@/components/ui';
 import { FolderPickerModal } from '@/components/FolderPickerModal';
 import { IngredientRow } from '@/components/IngredientRow';
+import {
+  getEffectiveIngredients,
+  hasGlutenFreeAdaptation,
+} from '@/domain/glutenFree';
 import { computeRecipePantryMatch } from '@/domain/pantryMatch';
 import { scaleQuantity } from '@/domain/scaling';
 import type {
@@ -53,12 +58,22 @@ export default function RecipeDetailPage({
 
   const [servingsOverride, setServingsOverride] = useState<number | null>(null);
   const [unitOverride, setUnitOverride] = useState<UnitSystem | null>(null);
+  const [recipeViewOverride, setRecipeViewOverride] = useState<
+    'gf' | 'original' | null
+  >(null);
   const [addingGroceries, setAddingGroceries] = useState(false);
   const [groceryNotice, setGroceryNotice] = useState<string | null>(null);
   const [foldersOpen, setFoldersOpen] = useState(false);
 
   const unitSystem = unitOverride ?? prefs.unitSystem;
   const targetServings = servingsOverride ?? recipe?.servings ?? 4;
+  const hasGf = useMemo(
+    () => (recipe ? hasGlutenFreeAdaptation(recipe) : false),
+    [recipe],
+  );
+  const recipeView: 'gf' | 'original' = hasGf
+    ? (recipeViewOverride ?? 'gf')
+    : 'original';
 
   const fetchDetail = useCallback(async () => {
     const [recRes, panRes, folRes] = await Promise.all([
@@ -142,6 +157,11 @@ export default function RecipeDetailPage({
     [pantryItems],
   );
 
+  const effectiveIngredients = useMemo(
+    () => (recipe ? getEffectiveIngredients(recipe.ingredients, recipeView) : []),
+    [recipe, recipeView],
+  );
+
   const pantryMatch = useMemo(() => {
     if (!recipe) {
       return {
@@ -151,8 +171,8 @@ export default function RecipeDetailPage({
         coverage: 0,
       };
     }
-    return computeRecipePantryMatch(recipe.ingredients, inStockSet);
-  }, [recipe, inStockSet]);
+    return computeRecipePantryMatch(effectiveIngredients, inStockSet);
+  }, [effectiveIngredients, recipe, inStockSet]);
 
   const assignedFolders = useMemo(() => {
     if (!recipe) return [];
@@ -185,7 +205,7 @@ export default function RecipeDetailPage({
 
   async function addMissingToGroceries() {
     if (!recipe) return;
-    const missing = recipe.ingredients.filter(
+    const missing = effectiveIngredients.filter(
       (ing) => !pantryMatch.matchedIds.has(ing.id),
     );
     if (missing.length === 0) {
@@ -241,7 +261,12 @@ export default function RecipeDetailPage({
 
   const cookHref = `/recipes/${recipe.id}/cook?servings=${encodeURIComponent(
     String(targetServings),
-  )}&units=${encodeURIComponent(unitSystem)}`;
+  )}&units=${encodeURIComponent(unitSystem)}&view=${encodeURIComponent(recipeView)}`;
+
+  const visibleIngredients =
+    recipeView === 'original'
+      ? recipe.ingredients.filter((ing) => !ing.isGfAddition)
+      : recipe.ingredients;
 
   return (
     <div className="space-y-6 pb-20 md:pb-6">
@@ -396,6 +421,51 @@ export default function RecipeDetailPage({
         ) : null}
       </div>
 
+      {/* Gluten-Free / Original Segmented Toggle */}
+      {hasGf ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl cp-surface border cp-border">
+          <div className="flex items-center gap-2 text-sm font-semibold cp-ink">
+            <WheatOff className="w-4 h-4 cp-gf-text shrink-0" />
+            <span>
+              {recipeView === 'gf'
+                ? 'Viewing Gluten-Free adaptation (original preserved)'
+                : 'Viewing Original recipe'}
+            </span>
+          </div>
+          <div
+            className="inline-flex rounded-xl cp-surface-muted p-1 border cp-border"
+            role="group"
+            aria-label="Recipe version"
+          >
+            <button
+              type="button"
+              onClick={() => setRecipeViewOverride('gf')}
+              aria-pressed={recipeView === 'gf'}
+              className={`inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-lg text-xs sm:text-sm font-bold cursor-pointer transition-colors ${
+                recipeView === 'gf'
+                  ? 'cp-gf-badge shadow-2xs'
+                  : 'cp-ink-muted hover:cp-ink'
+              }`}
+            >
+              <WheatOff className="w-3.5 h-3.5" />
+              Gluten-Free
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecipeViewOverride('original')}
+              aria-pressed={recipeView === 'original'}
+              className={`px-3.5 min-h-[38px] rounded-lg text-xs sm:text-sm font-bold cursor-pointer transition-colors ${
+                recipeView === 'original'
+                  ? 'cp-surface cp-ink shadow-2xs'
+                  : 'cp-ink-muted hover:cp-ink'
+              }`}
+            >
+              Original
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Responsive Split View: Single Column on Phone, Sticky Ingredients Left + Steps Right on Laptop */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
         {/* Ingredients Pane */}
@@ -452,13 +522,14 @@ export default function RecipeDetailPage({
           </div>
 
           <div className="divide-y cp-border">
-            {recipe.ingredients.map((ing) => (
+            {visibleIngredients.map((ing) => (
               <IngredientRow
                 key={ing.id}
                 ingredient={ing}
                 baseServings={recipe.servings}
                 targetServings={targetServings}
                 unitSystem={unitSystem}
+                viewMode={recipeView}
                 inPantry={pantryMatch.matchedIds.has(ing.id)}
               />
             ))}
@@ -477,9 +548,17 @@ export default function RecipeDetailPage({
                   <span className="w-8 h-8 rounded-full cp-accent-soft font-extrabold text-sm flex items-center justify-center shrink-0 mt-0.5">
                     {idx + 1}
                   </span>
-                  <p className="text-base sm:text-lg leading-relaxed cp-ink">
-                    {step.text}
-                  </p>
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <p className="text-base sm:text-lg leading-relaxed cp-ink">
+                      {step.text}
+                    </p>
+                    {recipeView === 'gf' && step.gfNote?.trim() ? (
+                      <div className="px-3.5 py-2.5 rounded-xl cp-gf-note text-sm sm:text-base leading-relaxed">
+                        <span className="font-bold">GF Note: </span>
+                        {step.gfNote}
+                      </div>
+                    ) : null}
+                  </div>
                 </li>
               ))}
             </ol>

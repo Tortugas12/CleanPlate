@@ -13,7 +13,7 @@ import { getDataDir } from '@/server/push';
 
 export const dynamic = 'force-dynamic';
 
-const IMAGE_PROXY_TIMEOUT_MS = 6000;
+const IMAGE_PROXY_TIMEOUT_MS = 10000;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
 const DISCOVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DISCOVER_CACHE_MAX_BYTES = 250 * 1024 * 1024; // 250 MB
@@ -35,8 +35,13 @@ interface CachedImageMeta {
   size: number;
 }
 
+type UpstreamImageOutcome =
+  | { ok: true; bytes: Uint8Array; contentType: string }
+  | { ok: false; status: number; error: string };
+
 let lastPruneAt = 0;
 let pruneInFlight: Promise<void> | null = null;
+const inFlightImageFetches = new Map<string, Promise<UpstreamImageOutcome>>();
 
 export function getDiscoverCacheDir(): string {
   return path.join(getDataDir(), 'discover-cache');
@@ -45,6 +50,74 @@ export function getDiscoverCacheDir(): string {
 export function resetDiscoverImageCacheStateForTests(): void {
   lastPruneAt = 0;
   pruneInFlight = null;
+  inFlightImageFetches.clear();
+}
+
+export function sniffRasterContentType(bytes: Uint8Array): string | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x45 && // E
+    bytes[10] === 0x42 && // B
+    bytes[11] === 0x50 // P
+  ) {
+    return 'image/webp';
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 && // G
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x38 && // 8
+    (bytes[4] === 0x37 || bytes[4] === 0x39) && // 7 or 9
+    bytes[5] === 0x61 // a
+  ) {
+    return 'image/gif';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 && // f
+    bytes[5] === 0x74 && // t
+    bytes[6] === 0x79 && // y
+    bytes[7] === 0x70 && // p
+    bytes[8] === 0x61 && // a
+    bytes[9] === 0x76 && // v
+    bytes[10] === 0x69 && // i
+    (bytes[11] === 0x66 || bytes[11] === 0x73) // f or s
+  ) {
+    return 'image/avif';
+  }
+  return null;
+}
+
+function resolveRefererHeader(rawRef: string, safeUrl: URL): string {
+  if (rawRef) {
+    try {
+      const parsed = new URL(rawRef);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `${parsed.origin}/`;
+      }
+    } catch {
+      // fall through to image origin
+    }
+  }
+  return `${safeUrl.origin}/`;
 }
 
 function cachePathsForUrl(urlStr: string): {
@@ -204,6 +277,124 @@ function buildImageResponse(
   });
 }
 
+async function fetchUpstreamImage(
+  safeUrl: URL,
+  cacheKeyUrl: string,
+  refererHeader: string,
+): Promise<UpstreamImageOutcome> {
+  try {
+    const fetchHeaders = {
+      Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*',
+      Referer: refererHeader,
+    };
+
+    let { response: upstream } = await safeFetch(cacheKeyUrl, {
+      method: 'GET',
+      headers: fetchHeaders,
+      timeoutMs: IMAGE_PROXY_TIMEOUT_MS,
+      skipInitialValidation: true,
+    });
+
+    // TheMealDB /preview thumbnails occasionally 404; retry once without /preview
+    if (!upstream.ok && isTheMealDbPreviewUrl(safeUrl)) {
+      await upstream.body?.cancel().catch(() => undefined);
+      const fallbackUrl = new URL(safeUrl.toString());
+      fallbackUrl.pathname = fallbackUrl.pathname.replace(/\/preview$/, '');
+      const retry = await safeFetch(fallbackUrl.toString(), {
+        method: 'GET',
+        headers: fetchHeaders,
+        timeoutMs: IMAGE_PROXY_TIMEOUT_MS,
+        skipInitialValidation: true,
+      });
+      upstream = retry.response;
+    } else if (
+      upstream.status === 401 ||
+      upstream.status === 403 ||
+      upstream.status === 404
+    ) {
+      // Retry once without Referer for CDNs that reject cross-origin or hotlink Referer headers
+      await upstream.body?.cancel().catch(() => undefined);
+      const retry = await safeFetch(cacheKeyUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*',
+          'Sec-Fetch-Site': 'none',
+        },
+        timeoutMs: IMAGE_PROXY_TIMEOUT_MS,
+        skipInitialValidation: true,
+      });
+      upstream = retry.response;
+    }
+
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        status: 502,
+        error: 'Upstream image unavailable',
+      };
+    }
+
+    const rawContentType = (upstream.headers.get('content-type') || '')
+      .split(';')[0]
+      ?.trim()
+      .toLowerCase();
+
+    const needsSniff =
+      !rawContentType ||
+      rawContentType === 'application/octet-stream' ||
+      rawContentType === 'binary/octet-stream';
+
+    if (!needsSniff && !ALLOWED_RASTER_CONTENT_TYPES.has(rawContentType)) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        status: 415,
+        error: 'Unsupported image media type',
+      };
+    }
+
+    const bytes = await readBoundedBytes(upstream, MAX_IMAGE_BYTES);
+    if (!bytes) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Image missing or exceeds size limit',
+      };
+    }
+
+    let contentType: string;
+    if (needsSniff) {
+      const sniffed = sniffRasterContentType(bytes);
+      if (!sniffed) {
+        return {
+          ok: false,
+          status: 415,
+          error: 'Unsupported image media type',
+        };
+      }
+      contentType = sniffed;
+    } else {
+      contentType =
+        rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType;
+    }
+
+    await writeDiskCache(cacheKeyUrl, bytes, contentType);
+    scheduleThrottledPrune();
+
+    return { ok: true, bytes, contentType };
+  } catch (err) {
+    if (err instanceof SafeFetchUrlError) {
+      return { ok: false, status: 400, error: err.message };
+    }
+    return {
+      ok: false,
+      status: 502,
+      error: 'Failed to load upstream image',
+    };
+  }
+}
+
 export async function GET(request: Request) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
@@ -230,76 +421,24 @@ export async function GET(request: Request) {
     return buildImageResponse(cached.bytes, cached.contentType);
   }
 
-  try {
-    const fetchHeaders = {
-      Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*',
-      Referer: `${safeUrl.origin}/`,
-    };
+  const rawRef = searchParams.get('ref')?.trim() ?? '';
+  const refererHeader = resolveRefererHeader(rawRef, safeUrl);
 
-    let { response: upstream } = await safeFetch(cacheKeyUrl, {
-      method: 'GET',
-      headers: fetchHeaders,
-      timeoutMs: IMAGE_PROXY_TIMEOUT_MS,
-      skipInitialValidation: true,
-    });
-
-    // TheMealDB /preview thumbnails occasionally 404; retry once without /preview
-    if (!upstream.ok && isTheMealDbPreviewUrl(safeUrl)) {
-      await upstream.body?.cancel().catch(() => undefined);
-      const fallbackUrl = new URL(safeUrl.toString());
-      fallbackUrl.pathname = fallbackUrl.pathname.replace(/\/preview$/, '');
-      const retry = await safeFetch(fallbackUrl.toString(), {
-        method: 'GET',
-        headers: fetchHeaders,
-        timeoutMs: IMAGE_PROXY_TIMEOUT_MS,
-        skipInitialValidation: true,
-      });
-      upstream = retry.response;
-    }
-
-    if (!upstream.ok) {
-      await upstream.body?.cancel().catch(() => undefined);
-      return NextResponse.json(
-        { error: 'Upstream image unavailable' },
-        { status: 502 },
-      );
-    }
-
-    const rawContentType = (upstream.headers.get('content-type') || '')
-      .split(';')[0]
-      ?.trim()
-      .toLowerCase();
-
-    if (!rawContentType || !ALLOWED_RASTER_CONTENT_TYPES.has(rawContentType)) {
-      await upstream.body?.cancel().catch(() => undefined);
-      return NextResponse.json(
-        { error: 'Unsupported image media type' },
-        { status: 415 },
-      );
-    }
-
-    const contentType =
-      rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType;
-
-    const bytes = await readBoundedBytes(upstream, MAX_IMAGE_BYTES);
-    if (!bytes) {
-      return NextResponse.json(
-        { error: 'Image missing or exceeds size limit' },
-        { status: 502 },
-      );
-    }
-
-    await writeDiskCache(cacheKeyUrl, bytes, contentType);
-    scheduleThrottledPrune();
-
-    return buildImageResponse(bytes, contentType);
-  } catch (err) {
-    if (err instanceof SafeFetchUrlError) {
-      return NextResponse.json({ error: err.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: 'Failed to load upstream image' },
-      { status: 502 },
+  let inFlight = inFlightImageFetches.get(cacheKeyUrl);
+  if (!inFlight) {
+    inFlight = fetchUpstreamImage(safeUrl, cacheKeyUrl, refererHeader).finally(
+      () => {
+        if (inFlightImageFetches.get(cacheKeyUrl) === inFlight) {
+          inFlightImageFetches.delete(cacheKeyUrl);
+        }
+      },
     );
+    inFlightImageFetches.set(cacheKeyUrl, inFlight);
   }
+
+  const outcome = await inFlight;
+  if (!outcome.ok) {
+    return NextResponse.json({ error: outcome.error }, { status: outcome.status });
+  }
+  return buildImageResponse(outcome.bytes, outcome.contentType);
 }

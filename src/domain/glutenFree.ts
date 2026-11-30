@@ -456,51 +456,125 @@ function isAlreadyGlutenFreeLine(text: string): boolean {
   return ALREADY_GF_MARKERS.some((marker) => marker.test(text));
 }
 
-function matchCase(source: string, replacement: string): string {
-  if (!source) return replacement;
-  const first = source[0];
-  if (first && first === first.toUpperCase() && first !== first.toLowerCase()) {
-    return replacement.charAt(0).toUpperCase() + replacement.slice(1);
-  }
-  return replacement;
-}
-
-function replaceStepTermSafely(
-  stepText: string,
-  pattern: RegExp,
-  replacement: string,
-): string {
+function findUnsafeStepMatches(stepText: string, pattern: RegExp): string[] {
   const globalPattern = new RegExp(
     pattern.source,
     pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
   );
 
-  return stepText.replace(globalPattern, (matched, ...args: unknown[]) => {
-    const offset = args[args.length - 2];
-    const fullString = args[args.length - 1];
-    if (typeof offset === 'number' && typeof fullString === 'string') {
-      const prefix = fullString.slice(Math.max(0, offset - 32), offset);
+  const matches: string[] = [];
+  for (const match of stepText.matchAll(globalPattern)) {
+    const matched = match[0];
+    const offset = match.index;
+    if (typeof offset === 'number') {
+      const prefix = stepText.slice(Math.max(0, offset - 32), offset);
       if (STEP_SAFE_PREFIX_RE.test(prefix)) {
-        return matched;
+        continue;
       }
-      const suffix = fullString.slice(
+      const suffix = stepText.slice(
         offset + matched.length,
         offset + matched.length + 24,
       );
       if (/^\s*\(?(gluten[- ]?free|gf)\b/i.test(suffix)) {
-        return matched;
+        continue;
       }
     }
-    return matchCase(matched, replacement);
-  });
+    matches.push(matched);
+  }
+  return matches;
 }
 
 function appendGlutenFreeTag(tags: string[]): string[] {
   const hasGfTag = tags.some((tag) => {
     const normalized = tag.trim().toLowerCase();
-    return normalized === 'gluten-free' || normalized === 'gluten free' || normalized === 'gf';
+    return (
+      normalized === 'gluten-free' ||
+      normalized === 'gluten free' ||
+      normalized === 'gf'
+    );
   });
   return hasGfTag ? [...tags] : [...tags, 'gluten-free'];
+}
+
+export function hasGlutenFreeAdaptation(recipe: {
+  ingredients: Ingredient[];
+  steps: RecipeStep[];
+}): boolean {
+  const hasIngredientGf = recipe.ingredients.some((ing) =>
+    Boolean(
+      ing.gfReplacement?.trim() ||
+        ing.gfQuantity != null ||
+        ing.gfUnit?.trim() ||
+        ing.gfNotes?.trim() ||
+        ing.isGfAddition,
+    ),
+  );
+  if (hasIngredientGf) return true;
+  return recipe.steps.some((step) => Boolean(step.gfNote?.trim()));
+}
+
+export function getEffectiveIngredients(
+  ingredients: Ingredient[],
+  view: 'gf' | 'original',
+): Ingredient[] {
+  if (view === 'original') {
+    return ingredients
+      .filter((ing) => !ing.isGfAddition)
+      .map((ing) => ({
+        id: ing.id,
+        quantity: ing.quantity,
+        unit: ing.unit,
+        name: ing.name,
+        notes: ing.notes,
+        aisle: ing.aisle,
+      }));
+  }
+
+  return ingredients.map((ing) => ({
+    ...ing,
+    name: ing.gfReplacement?.trim() || ing.name,
+    quantity: ing.gfQuantity ?? ing.quantity,
+    unit: ing.gfUnit?.trim() ? ing.gfUnit : ing.unit,
+    notes: ing.gfNotes?.trim() ? ing.gfNotes : ing.notes,
+  }));
+}
+
+export function clearGlutenFreeAdaptation(input: {
+  ingredients: Ingredient[];
+  steps: RecipeStep[];
+  tags: string[];
+}): {
+  ingredients: Ingredient[];
+  steps: RecipeStep[];
+  tags: string[];
+} {
+  const ingredients: Ingredient[] = input.ingredients
+    .filter((ing) => !ing.isGfAddition)
+    .map((ing) => ({
+      id: ing.id,
+      quantity: ing.quantity,
+      unit: ing.unit,
+      name: ing.name,
+      notes: ing.notes,
+      aisle: ing.aisle,
+    }));
+
+  const steps: RecipeStep[] = input.steps.map((step) => ({
+    id: step.id,
+    order: step.order,
+    text: step.text,
+  }));
+
+  const tags = input.tags.filter((tag) => {
+    const normalized = tag.trim().toLowerCase();
+    return (
+      normalized !== 'gluten-free' &&
+      normalized !== 'gluten free' &&
+      normalized !== 'gf'
+    );
+  });
+
+  return { ingredients, steps, tags };
 }
 
 export function convertRecipeToGlutenFree(input: {
@@ -513,8 +587,16 @@ export function convertRecipeToGlutenFree(input: {
   let hasUnchangedGfFlour = false;
 
   const nextIngredients: Ingredient[] = input.ingredients.map((ing) => {
+    if (ing.isGfAddition) {
+      return { ...ing };
+    }
+
     const combinedLine = `${ing.name}${ing.notes ? ` ${ing.notes}` : ''}`.trim();
     if (!ing.name.trim()) {
+      return { ...ing };
+    }
+
+    if (ing.gfReplacement?.trim()) {
       return { ...ing };
     }
 
@@ -537,7 +619,7 @@ export function convertRecipeToGlutenFree(input: {
         appliedRules.push({ rule, matchedText });
         return {
           ...ing,
-          name: nextName,
+          gfReplacement: nextName,
         };
       }
     }
@@ -556,17 +638,40 @@ export function convertRecipeToGlutenFree(input: {
   }
 
   const nextSteps: RecipeStep[] = input.steps.map((step) => {
-    let updatedText = step.text;
+    const swapClauses: string[] = [];
+    const seenReplacements = new Set<string>();
+
     for (const { rule } of appliedRules) {
       const stepRepl = rule.stepReplacement ?? rule.replacement;
-      // Avoid rewriting generic "flour" in steps if the recipe also uses a kept GF flour like almond flour
+      // Avoid matching generic "flour" in steps if the recipe also uses a kept GF flour like almond flour
       const effectivePattern =
         rule.stepPattern && !hasUnchangedGfFlour ? rule.stepPattern : rule.pattern;
-      updatedText = replaceStepTermSafely(updatedText, effectivePattern, stepRepl);
+      const matches = findUnsafeStepMatches(step.text, effectivePattern);
+      if (matches.length > 0) {
+        const key = stepRepl.toLowerCase();
+        if (!seenReplacements.has(key)) {
+          seenReplacements.add(key);
+          const matchedLabel = matches[0]!.toLowerCase();
+          swapClauses.push(`${stepRepl} instead of ${matchedLabel}`);
+        }
+      }
     }
+
+    if (swapClauses.length === 0) {
+      return { ...step };
+    }
+
+    const generatedNote = `Use ${swapClauses.join('; ')}.`;
+    const existingNote = step.gfNote?.trim();
+    const combinedNote = existingNote
+      ? existingNote.toLowerCase().includes(generatedNote.toLowerCase())
+        ? existingNote
+        : `${existingNote} ${generatedNote}`
+      : generatedNote;
+
     return {
       ...step,
-      text: updatedText,
+      gfNote: combinedNote.slice(0, 1000),
     };
   });
 

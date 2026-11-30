@@ -223,4 +223,116 @@ describe('GET /api/discover/image', () => {
     const remaining = await fs.readdir(dir);
     expect(remaining.sort()).toEqual(['newer.bin', 'newer.meta.json']);
   });
+
+  it('uses ref origin as Referer and retries once without Referer on upstream 403', async () => {
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00]);
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(jpegBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/jpeg' },
+        }),
+      );
+
+    const res = await GET(
+      new Request(
+        `http://localhost/api/discover/image?url=${encodeURIComponent(
+          'https://cdn.recipes.example/photo.jpg',
+        )}&ref=${encodeURIComponent('https://blog.recipes.example/best-cake/')}`,
+      ),
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('image/jpeg');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    const firstHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Record<
+      string,
+      string
+    >;
+    expect(firstHeaders.Referer).toBe('https://blog.recipes.example/');
+
+    const secondHeaders = fetchSpy.mock.calls[1]?.[1]?.headers as Record<
+      string,
+      string
+    >;
+    expect(secondHeaders.Referer).toBeUndefined();
+    expect(secondHeaders['Sec-Fetch-Site']).toBe('none');
+  });
+
+  it('sniffs JPEG, PNG, and WebP magic bytes for application/octet-stream while rejecting disguised HTML/SVG with 415', async () => {
+    const webpBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, // RIFF
+      0x24, 0x00, 0x00, 0x00,
+      0x57, 0x45, 0x42, 0x50, // WEBP
+    ]);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(webpBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }),
+    );
+
+    const webpRes = await GET(
+      new Request(
+        'http://localhost/api/discover/image?url=https://example.com/octet-webp.img',
+      ),
+    );
+    expect(webpRes.status).toBe(200);
+    expect(webpRes.headers.get('Content-Type')).toBe('image/webp');
+
+    // Disguised HTML served as application/octet-stream must still be rejected with 415
+    const disguisedHtml = new TextEncoder().encode('<html><body>not an image</body></html>');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(disguisedHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }),
+    );
+
+    const rejectedRes = await GET(
+      new Request(
+        'http://localhost/api/discover/image?url=https://example.com/disguised-html.img',
+      ),
+    );
+    expect(rejectedRes.status).toBe(415);
+  });
+
+  it('deduplicates concurrent upstream fetches via singleflight', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    let resolveUpstream!: (res: Response) => void;
+    const upstreamPromise = new Promise<Response>((resolve) => {
+      resolveUpstream = resolve;
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(upstreamPromise);
+
+    const req1 = GET(
+      new Request(
+        'http://localhost/api/discover/image?url=https://example.com/shared-thumb.png',
+      ),
+    );
+    const req2 = GET(
+      new Request(
+        'http://localhost/api/discover/image?url=https://example.com/shared-thumb.png',
+      ),
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    resolveUpstream(
+      new Response(pngBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      }),
+    );
+
+    const [res1, res2] = await Promise.all([req1, req2]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
 });

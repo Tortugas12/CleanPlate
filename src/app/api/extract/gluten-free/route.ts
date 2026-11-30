@@ -73,8 +73,9 @@ export async function POST(request: Request) {
     });
 
     return NextResponse.json({
-      steps: result.steps,
-      ...(result.ingredients ? { ingredients: result.ingredients } : {}),
+      addedIngredients: result.addedIngredients,
+      ingredientAdjustments: result.ingredientAdjustments,
+      stepNotes: result.stepNotes,
       ...(result.prepMinutes !== undefined
         ? { prepMinutes: result.prepMinutes }
         : {}),

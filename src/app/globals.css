@@ -15,6 +15,9 @@
   --cp-pantry-soft: #e6f4ed;
   --cp-danger: #c62828;
   --cp-danger-soft: #fdecea;
+  --cp-gf: #1d6fa5;
+  --cp-gf-soft: #e8f4fc;
+  --cp-gf-border: #b6daf2;
 }
 
 .dark {
@@ -31,6 +34,9 @@
   --cp-pantry-soft: #1b3328;
   --cp-danger: #ef5350;
   --cp-danger-soft: #3b1d1d;
+  --cp-gf: #60b4e8;
+  --cp-gf-soft: #162d3d;
+  --cp-gf-border: #274f6b;
 }
 
 @layer base {
@@ -107,6 +113,22 @@
 .cp-danger-soft {
   background-color: var(--cp-danger-soft);
   color: var(--cp-danger);
+}
+
+.cp-gf-text {
+  color: var(--cp-gf);
+}
+
+.cp-gf-badge {
+  background-color: var(--cp-gf-soft);
+  color: var(--cp-gf);
+  border: 1px solid var(--cp-gf-border);
+}
+
+.cp-gf-note {
+  background-color: var(--cp-gf-soft);
+  border: 1px solid var(--cp-gf-border);
+  color: var(--cp-gf);
 }
 
 /* Safe area padding for iOS PWA bottom bar */

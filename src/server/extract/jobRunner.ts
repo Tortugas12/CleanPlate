@@ -9,8 +9,10 @@ import { getDataDir, sendPushToUser, type PushNotificationPayload } from '@/serv
 import { formatNetworkError } from '@/server/http/safeFetch';
 import {
   refineGlutenFreeSteps,
+  type GlutenFreeAddedIngredient,
+  type GlutenFreeIngredientAdjustment,
   type GlutenFreeRefineInput,
-  type GlutenFreeRefinedIngredient,
+  type GlutenFreeStepNote,
 } from './glutenFreeRefine';
 import {
   runExtractionPipeline,
@@ -45,8 +47,9 @@ export interface GlutenFreeJobResult {
   status: 'ok';
   extractor: 'ollama';
   sourceType: 'gluten_free';
-  steps: string[];
-  ingredients?: GlutenFreeRefinedIngredient[];
+  addedIngredients: GlutenFreeAddedIngredient[];
+  ingredientAdjustments: GlutenFreeIngredientAdjustment[];
+  stepNotes: GlutenFreeStepNote[];
   prepMinutes?: number | null;
   cookMinutes?: number | null;
   adjustments: string[];
@@ -337,7 +340,7 @@ export function toJobSummary(
   if (parsedResult) {
     if (isGlutenFreeJobResult(parsedResult)) {
       summary.extractor = parsedResult.extractor;
-      summary.stepCount = parsedResult.steps.length;
+      summary.stepCount = parsedResult.stepNotes?.length ?? 0;
     } else {
       summary.sourceUrl = parsedResult.sourceUrl ?? summary.sourceUrl ?? null;
       if (parsedResult.status === 'ok') {
@@ -851,8 +854,9 @@ async function processSingleJob(
         status: 'ok',
         extractor: 'ollama',
         sourceType: 'gluten_free',
-        steps: refined.steps,
-        ...(refined.ingredients ? { ingredients: refined.ingredients } : {}),
+        addedIngredients: refined.addedIngredients ?? [],
+        ingredientAdjustments: refined.ingredientAdjustments ?? [],
+        stepNotes: refined.stepNotes ?? [],
         ...(refined.prepMinutes !== undefined
           ? { prepMinutes: refined.prepMinutes }
           : {}),

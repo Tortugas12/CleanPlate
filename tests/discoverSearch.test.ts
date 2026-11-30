@@ -975,4 +975,125 @@ describe('discover search helpers', () => {
       );
     }
   });
+
+  it('resolves protocol-relative and relative SearXNG image URLs and extracts og:image:secure_url and link[rel=image_src]', () => {
+    const mapped = mapSearxngResults({
+      results: [
+        {
+          title: 'Protocol-Relative Soup',
+          url: 'https://soups.example/tomato',
+          content: 'Warm soup.',
+          img_src: '//cdn.soups.example/tomato.jpg',
+        },
+        {
+          title: 'Relative Pasta',
+          url: 'https://pasta.example/recipes/creamy-tomato-penne/',
+          content: 'Quick penne.',
+          thumbnail_src: '/img/penne.webp',
+        },
+      ],
+    });
+
+    expect(mapped).toHaveLength(2);
+    expect(mapped[0]?.imageUrl).toBe('https://cdn.soups.example/tomato.jpg');
+    expect(mapped[1]?.imageUrl).toBe('https://pasta.example/img/penne.webp');
+
+    const secureOgHtml = `
+      <html><head>
+        <meta property="og:image:secure_url" content="https://cdn.secure.example/dish.jpg" />
+      </head></html>
+    `;
+    expect(
+      extractRecipeMetadataFromHtml(secureOgHtml, 'https://secure.example/dish')
+        .imageUrl,
+    ).toBe('https://cdn.secure.example/dish.jpg');
+
+    const linkImgHtml = `
+      <html><head>
+        <link rel="image_src" href="/media/hero.png" />
+      </head></html>
+    `;
+    expect(
+      extractRecipeMetadataFromHtml(linkImgHtml, 'https://link.example/post')
+        .imageUrl,
+    ).toBe('https://link.example/media/hero.png');
+  });
+
+  it('updates searchCache progressively mid-flight and avoids duplicate fetches via pageMetaCache', async () => {
+    process.env.SEARXNG_URL = 'http://searxng.local:8080';
+
+    let resolveSlowPage!: (res: Response) => void;
+    const slowPagePromise = new Promise<Response>((resolve) => {
+      resolveSlowPage = resolve;
+    });
+
+    let fastPageFetches = 0;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith('http://searxng.local:8080')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Fast Brownies',
+                url: 'https://fast.example/brownies',
+                content: 'Fudgy brownies.',
+              },
+              {
+                title: 'Slow Cookies',
+                url: 'https://slow.example/cookies',
+                content: 'Chewy cookies.',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('fast.example')) {
+        fastPageFetches += 1;
+        return new Response(
+          '<html><head><meta property="og:image" content="https://fast.example/brownies.jpg" /><script type="application/ld+json">{"@type":"Recipe","name":"Fast Brownies"}</script></head></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      return slowPagePromise;
+    });
+
+    const initial = await searchRecipes({
+      query: 'gluten free brownies',
+      fastEnrichBudgetMs: 30,
+      fetchFn: mockFetch,
+    });
+
+    expect(initial.ok).toBe(true);
+    if (initial.ok) {
+      // Mid-flight: fast item already populated via onProgress while slow item is still enriching
+      expect(initial.enriching).toBe(true);
+      const fastItem = initial.items.find((i) => i.domain === 'fast.example');
+      expect(fastItem?.imageUrl).toBe('https://fast.example/brownies.jpg');
+    }
+
+    // Finish slow item
+    resolveSlowPage(
+      new Response(
+        '<html><head><meta property="og:image" content="https://slow.example/cookies.jpg" /></head></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    // A refresh search that returns the same fast.example URL should hit pageMetaCache without refetching HTML
+    const refreshed = await searchRecipes({
+      query: 'gluten free brownies',
+      refresh: true,
+      fetchFn: mockFetch,
+    });
+    expect(refreshed.ok).toBe(true);
+    expect(fastPageFetches).toBe(1);
+    if (refreshed.ok) {
+      expect(
+        refreshed.items.find((i) => i.domain === 'fast.example')?.imageUrl,
+      ).toBe('https://fast.example/brownies.jpg');
+    }
+  });
 });

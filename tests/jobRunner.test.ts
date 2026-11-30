@@ -587,31 +587,39 @@ describe('Background extraction jobRunner', () => {
         });
         options?.onValidating?.();
         return {
-          steps: [
-            'Whisk GF 1-to-1 flour with milk and let batter rest 15 minutes.',
-            'Cook on medium-low heat until golden.',
-          ],
-          ingredients: [
+          addedIngredients: [
             {
-              id: 'ing-1',
-              quantity: 1.25,
-              unit: 'cup',
-              name: '1:1 gluten-free baking flour',
-              notes: null,
-              aisle: 'Pantry & Dry Goods',
+              id: 'gf-add-1',
+              quantity: 0.5,
+              unit: 'tsp',
+              name: 'xanthan gum',
+              notes: 'Added for gluten-free binding',
+              aisle: 'Other',
+              isGfAddition: true,
             },
+          ],
+          ingredientAdjustments: [
             {
               id: 'ing-2',
-              quantity: 1.25,
-              unit: 'cup',
-              name: 'milk',
-              notes: 'extra 1/4 cup for GF hydration',
-              aisle: 'Dairy & Eggs',
+              matchName: 'milk',
+              gfQuantity: 1.25,
+              gfNotes: 'extra 1/4 cup for GF hydration',
+            },
+          ],
+          stepNotes: [
+            {
+              stepNumber: 1,
+              note: 'Whisk in 1/2 tsp xanthan gum and let batter rest 15 minutes.',
+            },
+            {
+              stepNumber: 2,
+              note: 'Cook on medium-low heat until golden.',
             },
           ],
           prepMinutes: 25,
           cookMinutes: 15,
           adjustments: [
+            'Added 1/2 tsp xanthan gum for GF structure',
             'Added 1/4 cup extra milk to account for GF flour absorption',
             'Increased prep time by 15 minutes for batter hydration rest',
           ],
@@ -654,8 +662,13 @@ describe('Background extraction jobRunner', () => {
     const parsedResult = JSON.parse(finished!.resultJson!) as {
       status: string;
       sourceType: string;
-      steps: string[];
-      ingredients?: Array<{ id?: string; quantity: number | null; name: string }>;
+      addedIngredients: Array<{ id: string; name: string; isGfAddition: boolean }>;
+      ingredientAdjustments: Array<{
+        id?: string;
+        matchName: string;
+        gfQuantity?: number | null;
+      }>;
+      stepNotes: Array<{ stepNumber: number; note: string }>;
       prepMinutes?: number | null;
       cookMinutes?: number | null;
       adjustments: string[];
@@ -664,11 +677,13 @@ describe('Background extraction jobRunner', () => {
     };
     expect(parsedResult.status).toBe('ok');
     expect(parsedResult.sourceType).toBe('gluten_free');
-    expect(parsedResult.steps).toHaveLength(2);
-    expect(parsedResult.ingredients).toHaveLength(2);
+    expect(parsedResult.addedIngredients).toHaveLength(1);
+    expect(parsedResult.addedIngredients[0]?.isGfAddition).toBe(true);
+    expect(parsedResult.ingredientAdjustments).toHaveLength(1);
+    expect(parsedResult.stepNotes).toHaveLength(2);
     expect(parsedResult.prepMinutes).toBe(25);
     expect(parsedResult.cookMinutes).toBe(15);
-    expect(parsedResult.adjustments).toHaveLength(2);
+    expect(parsedResult.adjustments).toHaveLength(3);
     expect(parsedResult.notes).toContain('grittiness');
     expect(pushes).toHaveLength(1);
     expect(pushes[0]?.title).toBe('Gluten-Free Refinement Ready!');

@@ -41,6 +41,12 @@ export const ingredientSchema = z.object({
   name: z.string().trim().min(1).max(200),
   notes: z.string().trim().max(200).nullable(),
   aisle: z.string().trim().min(1).max(64).default('Other'),
+  // Optional Gluten-Free adaptation metadata (preserves original fields above)
+  gfReplacement: z.string().trim().max(200).nullable().optional(),
+  gfQuantity: z.number().finite().positive().nullable().optional(),
+  gfUnit: z.string().trim().max(40).nullable().optional(),
+  gfNotes: z.string().trim().max(200).nullable().optional(),
+  isGfAddition: z.boolean().optional(),
 });
 
 export type Ingredient = z.infer<typeof ingredientSchema>;
@@ -49,6 +55,8 @@ export const recipeStepSchema = z.object({
   id: z.string().min(1),
   order: z.number().int().positive(),
   text: z.string().trim().min(1).max(4000),
+  // Optional Gluten-Free modification note displayed in distinct color under the step
+  gfNote: z.string().trim().max(1000).nullable().optional(),
 });
 
 export type RecipeStep = z.infer<typeof recipeStepSchema>;

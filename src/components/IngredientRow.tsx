@@ -11,6 +11,7 @@ interface IngredientRowProps {
   baseServings: number;
   targetServings: number;
   unitSystem: UnitSystem;
+  viewMode?: 'gf' | 'original';
   inPantry?: boolean;
   checkable?: boolean;
   checked?: boolean;
@@ -18,28 +19,65 @@ interface IngredientRowProps {
   fontSizePx?: number;
 }
 
+function formatScaledMeasure(
+  quantity: number | null,
+  unit: string | null,
+  baseServings: number,
+  targetServings: number,
+  unitSystem: UnitSystem,
+): string {
+  const scaledQty = scaleQuantity(quantity, baseServings, targetServings);
+  const converted = convertUnit(scaledQty, unit, unitSystem);
+  const qtyText = formatQuantity(converted.quantity, {
+    preferDecimal: converted.preferDecimal,
+  });
+  const unitText = converted.unit ? ` ${converted.unit}` : '';
+  return `${qtyText}${unitText}`.trim();
+}
+
 export function IngredientRow({
   ingredient,
   baseServings,
   targetServings,
   unitSystem,
+  viewMode = 'original',
   inPantry = false,
   checkable = false,
   checked = false,
   onToggleCheck,
   fontSizePx,
 }: IngredientRowProps) {
-  const scaledQty = scaleQuantity(
+  const originalMeasure = formatScaledMeasure(
     ingredient.quantity,
+    ingredient.unit,
     baseServings,
     targetServings,
+    unitSystem,
   );
-  const converted = convertUnit(scaledQty, ingredient.unit, unitSystem);
-  const qtyText = formatQuantity(converted.quantity, {
-    preferDecimal: converted.preferDecimal,
-  });
-  const unitText = converted.unit ? ` ${converted.unit}` : '';
-  const measureText = `${qtyText}${unitText}`.trim();
+
+  const isGfView = viewMode === 'gf';
+  const isGfAddition = isGfView && Boolean(ingredient.isGfAddition);
+  const hasGfOverride =
+    isGfView &&
+    !isGfAddition &&
+    Boolean(
+      ingredient.gfReplacement?.trim() ||
+        ingredient.gfQuantity != null ||
+        ingredient.gfUnit?.trim() ||
+        ingredient.gfNotes?.trim(),
+    );
+
+  const gfMeasure = hasGfOverride
+    ? formatScaledMeasure(
+        ingredient.gfQuantity ?? ingredient.quantity,
+        ingredient.gfUnit?.trim() ? ingredient.gfUnit : ingredient.unit,
+        baseServings,
+        targetServings,
+        unitSystem,
+      )
+    : originalMeasure;
+  const gfName = ingredient.gfReplacement?.trim() || ingredient.name;
+  const gfNotes = ingredient.gfNotes?.trim() || ingredient.notes;
 
   const content = (
     <div
@@ -66,14 +104,54 @@ export function IngredientRow({
           </span>
         ) : null}
 
-        <div className={checked ? 'line-through' : ''}>
-          {measureText ? (
-            <span className="font-bold cp-ink mr-1.5">{measureText}</span>
-          ) : null}
-          <span className="cp-ink">{ingredient.name}</span>
-          {ingredient.notes ? (
-            <span className="cp-ink-muted">, {ingredient.notes}</span>
-          ) : null}
+        <div className={`min-w-0 ${checked ? 'line-through' : ''}`}>
+          {isGfAddition ? (
+            <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold leading-tight cp-gf-badge align-middle">
+                GF Added
+              </span>
+              {originalMeasure ? (
+                <span className="font-bold cp-gf-text">{originalMeasure}</span>
+              ) : null}
+              <span className="font-semibold cp-gf-text">{ingredient.name}</span>
+              {ingredient.notes ? (
+                <span className="cp-gf-text opacity-85">
+                  , {ingredient.notes}
+                </span>
+              ) : null}
+            </div>
+          ) : hasGfOverride ? (
+            <div className="space-y-0.5">
+              <div className="text-[0.88em] line-through cp-ink-muted">
+                {originalMeasure ? (
+                  <span className="font-semibold mr-1.5">{originalMeasure}</span>
+                ) : null}
+                <span>{ingredient.name}</span>
+                {ingredient.notes ? <span>, {ingredient.notes}</span> : null}
+              </div>
+              <div className="cp-gf-text">
+                {gfMeasure ? (
+                  <span className="font-bold mr-1.5">{gfMeasure}</span>
+                ) : null}
+                <span className="font-semibold">{gfName}</span>
+                {gfNotes ? (
+                  <span className="opacity-85">, {gfNotes}</span>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <div>
+              {originalMeasure ? (
+                <span className="font-bold cp-ink mr-1.5">
+                  {originalMeasure}
+                </span>
+              ) : null}
+              <span className="cp-ink">{ingredient.name}</span>
+              {ingredient.notes ? (
+                <span className="cp-ink-muted">, {ingredient.notes}</span>
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
 

@@ -9,10 +9,12 @@ import {
   Monitor,
   MonitorOff,
   Timer,
+  WheatOff,
 } from 'lucide-react';
 import { Card, ErrorBanner, LoadingSkeleton } from '@/components/ui';
 import { IngredientRow } from '@/components/IngredientRow';
 import { CookTimerBar, type ActiveTimer } from '@/components/CookTimerBar';
+import { hasGlutenFreeAdaptation } from '@/domain/glutenFree';
 import { parseStepTimers } from '@/domain/timers';
 import type { RecipeRecord, UnitSystem } from '@/domain/types';
 import { usePreferences } from '@/hooks/usePreferences';
@@ -40,11 +42,22 @@ export default function CookModePage({
 
   const queryServings = Number(searchParams.get('servings'));
   const queryUnits = searchParams.get('units');
+  const queryView = searchParams.get('view');
   const [unitOverride, setUnitOverride] = useState<UnitSystem | null>(
     queryUnits === 'us' || queryUnits === 'metric' ? queryUnits : null,
   );
+  const [viewOverride, setViewOverride] = useState<'gf' | 'original' | null>(
+    queryView === 'gf' || queryView === 'original' ? queryView : null,
+  );
 
   const unitSystem = unitOverride ?? prefs.unitSystem;
+  const hasGf = useMemo(
+    () => (recipe ? hasGlutenFreeAdaptation(recipe) : false),
+    [recipe],
+  );
+  const recipeView: 'gf' | 'original' = hasGf
+    ? (viewOverride ?? 'gf')
+    : 'original';
 
   // Checkboxes & completed steps
   const [checkedIngredients, setCheckedIngredients] = useState<Set<string>>(
@@ -182,6 +195,43 @@ export default function CookModePage({
     );
   }
 
+  const visibleIngredients =
+    recipeView === 'original'
+      ? recipe.ingredients.filter((ing) => !ing.isGfAddition)
+      : recipe.ingredients;
+
+  const checkedVisibleCount = visibleIngredients.filter((ing) =>
+    checkedIngredients.has(ing.id),
+  ).length;
+
+  function renderTimerSegments(text: string, stepIdx: number, isGf = false) {
+    const segments = parseStepTimers(text);
+    return segments.map((seg, segIdx) => {
+      if (seg.type === 'text') {
+        return <React.Fragment key={segIdx}>{seg.text}</React.Fragment>;
+      }
+      return (
+        <button
+          key={segIdx}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            startInlineTimer(seg.seconds, seg.label, stepIdx);
+          }}
+          className={`inline-flex items-center gap-1.5 mx-1 px-3 py-0.5 rounded-full font-bold hover:opacity-90 align-baseline cursor-pointer ${
+            isGf
+              ? 'cp-gf-badge'
+              : 'cp-accent-soft border border-[#D95D39]/30'
+          }`}
+          style={{ fontSize: `${Math.max(15, textPx - 2)}px` }}
+        >
+          <Timer className="w-4 h-4 shrink-0" />
+          {seg.text}
+        </button>
+      );
+    });
+  }
+
   const ingredientsPanel = (
     <Card className="space-y-3">
       <div className="flex items-center justify-between pb-2 border-b cp-border">
@@ -189,17 +239,18 @@ export default function CookModePage({
           Ingredients ({targetServings} serv)
         </h2>
         <span className="text-xs font-semibold cp-ink-muted">
-          {checkedIngredients.size}/{recipe.ingredients.length} ready
+          {checkedVisibleCount}/{visibleIngredients.length} ready
         </span>
       </div>
       <div className="divide-y cp-border">
-        {recipe.ingredients.map((ing) => (
+        {visibleIngredients.map((ing) => (
           <IngredientRow
             key={ing.id}
             ingredient={ing}
             baseServings={recipe.servings}
             targetServings={targetServings}
             unitSystem={unitSystem}
+            viewMode={recipeView}
             checkable
             checked={checkedIngredients.has(ing.id)}
             onToggleCheck={() => toggleIngredient(ing.id)}
@@ -214,7 +265,6 @@ export default function CookModePage({
     <div className="space-y-4">
       {recipe.steps.map((step, idx) => {
         const isDone = completedSteps.has(step.id);
-        const segments = parseStepTimers(step.text);
 
         return (
           <div
@@ -246,29 +296,20 @@ export default function CookModePage({
               </span>
 
               <div
-                className="flex-1 cp-ink"
+                className="flex-1 min-w-0 cp-ink space-y-3"
                 style={{ fontSize: `${textPx}px`, lineHeight: 1.45 }}
               >
-                {segments.map((seg, segIdx) => {
-                  if (seg.type === 'text') {
-                    return <React.Fragment key={segIdx}>{seg.text}</React.Fragment>;
-                  }
-                  return (
-                    <button
-                      key={segIdx}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        startInlineTimer(seg.seconds, seg.label, idx);
-                      }}
-                      className="inline-flex items-center gap-1.5 mx-1 px-3 py-0.5 rounded-full font-bold cp-accent-soft hover:opacity-90 border border-[#D95D39]/30 align-baseline cursor-pointer"
-                      style={{ fontSize: `${Math.max(15, textPx - 2)}px` }}
-                    >
-                      <Timer className="w-4 h-4 shrink-0" />
-                      {seg.text}
-                    </button>
-                  );
-                })}
+                <div>{renderTimerSegments(step.text, idx)}</div>
+
+                {recipeView === 'gf' && step.gfNote?.trim() ? (
+                  <div
+                    className="px-3.5 py-2.5 rounded-xl cp-gf-note leading-relaxed"
+                    style={{ fontSize: `${Math.max(15, textPx - 2)}px` }}
+                  >
+                    <span className="font-bold">GF Note: </span>
+                    {renderTimerSegments(step.gfNote, idx, true)}
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>
@@ -301,6 +342,41 @@ export default function CookModePage({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* GF / Original Toggle Pill */}
+            {hasGf ? (
+              <div
+                className="inline-flex items-center rounded-xl cp-surface-muted p-0.5 border cp-border"
+                role="group"
+                aria-label="Recipe version"
+              >
+                <button
+                  type="button"
+                  onClick={() => setViewOverride('gf')}
+                  aria-pressed={recipeView === 'gf'}
+                  className={`inline-flex items-center gap-1 px-2.5 min-h-[40px] rounded-lg text-xs sm:text-sm font-bold cursor-pointer transition-colors ${
+                    recipeView === 'gf'
+                      ? 'cp-gf-badge shadow-2xs'
+                      : 'cp-ink-muted'
+                  }`}
+                >
+                  <WheatOff className="w-3.5 h-3.5" />
+                  GF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewOverride('original')}
+                  aria-pressed={recipeView === 'original'}
+                  className={`px-2.5 min-h-[40px] rounded-lg text-xs sm:text-sm font-bold cursor-pointer transition-colors ${
+                    recipeView === 'original'
+                      ? 'cp-surface cp-ink shadow-2xs'
+                      : 'cp-ink-muted'
+                  }`}
+                >
+                  Orig
+                </button>
+              </div>
+            ) : null}
+
             {/* Keep Screen On Pill */}
             <button
               type="button"
@@ -389,7 +465,7 @@ export default function CookModePage({
                 : 'cp-ink-muted'
             }`}
           >
-            Ingredients ({recipe.ingredients.length})
+            Ingredients ({visibleIngredients.length})
           </button>
         </div>
       </div>
