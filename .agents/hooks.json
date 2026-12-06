@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "command": ".agents/hooks/pre-tool-guard.sh"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "command": ".agents/hooks/post-tool-format.sh"
+      }
+    ]
+  }
+}
