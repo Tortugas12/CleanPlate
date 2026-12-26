@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS deps
+FROM node:26-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-slim AS builder
+FROM node:26-slim AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -13,7 +13,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 RUN npx esbuild src/db/migrate.ts --bundle --platform=node --target=node22 --outfile=dist/migrate.js
 
-FROM node:22-slim AS whisper-builder
+FROM node:26-slim AS whisper-builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -32,7 +32,7 @@ RUN cmake -B build \
     && cmake --build build --target whisper-cli -j"$(nproc)" \
     && /src/whisper.cpp/build/bin/whisper-cli --help >/dev/null
 
-FROM node:22-slim AS runner
+FROM node:26-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
