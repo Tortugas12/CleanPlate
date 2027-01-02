@@ -1,7 +1,7 @@
 """Branch name, version bump and required documents."""
 import re
 
-PREFIXES = ("feat", "UI", "fix", "chore")
+PREFIXES = ("feat", "UI", "fix", "chore", "release")
 BRANCH = re.compile(rf"^({'|'.join(PREFIXES)})-[A-Za-z0-9._-]+$")
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
@@ -14,7 +14,7 @@ def branch_kind(branch):
 def check_branch(context):
     if context.kind:
         return []
-    return [f"Branch '{context.branch}' must be named feat-*, UI-*, fix-* or chore-*."]
+    return [f"Branch '{context.branch}' must be named feat-*, UI-*, fix-*, chore-* or release-*."]
 
 
 def parse_version(text):
@@ -28,6 +28,8 @@ def allowed_versions(kind, old):
         return [(major, minor + 1, 0), (major + 1, 0, 0)]
     if kind in ("fix", "UI"):
         return [(major, minor, patch + 1)]
+    if kind == "release":
+        return [old, (major, minor, patch + 1), (major, minor + 1, 0), (major + 1, 0, 0)]
     return [old]
 
 
