@@ -80,6 +80,13 @@ class GuardTest(unittest.TestCase):
         self.good_feature("2.0.0")
         self.assert_clean()
 
+    def test_release_branch_keeps_or_raises_the_version(self):
+        self.good_feature("1.4.2")
+        self.assert_clean(branch="release-1.4.2")
+        self.write("VERSION", "1.4.1\n")
+        self.commit()
+        self.assert_fails("a release- branch needs", branch="release-1.4.2")
+
     def test_branch_name(self):
         self.good_feature()
         self.assert_fails("must be named", branch="feature/x")

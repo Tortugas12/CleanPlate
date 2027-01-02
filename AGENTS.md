@@ -22,8 +22,10 @@ Start each piece of work on its own branch from an up-to-date `main`. Never comm
 | `fix-` | Bug fix | patch (`1.4.2` to `1.4.3`) |
 | `UI-` | Interface change | patch |
 | `chore-` | Tooling, cleanup, docs | none |
+| `release-` | Publish a release | none, or raise it if that version is already released |
 
-The version lives in `VERSION` (`major.minor.patch`). Releases are tagged `v<VERSION>` automatically on merge.
+The version lives in `VERSION` (`major.minor.patch`). Only merging a `release-` branch publishes a
+release, tagged `v<VERSION>`. Open one only when the owner asks for a release.
 
 ## While working
 - Work in small steps. Every step that adds or changes behavior adds tests, and you confirm each new test
