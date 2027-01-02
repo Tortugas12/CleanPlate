@@ -23,15 +23,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Release when VERSION has no tag yet. The push that first adds VERSION releases nothing.
+      # A merge releases only when it changes VERSION to a version with no tag. Running this by hand releases any
+      # untagged version, which is how a failed release is retried.
       - name: Is this version new?
         id: version
         run: |
-          tag="v$(tr -d '[:space:]' < VERSION)"
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           new=true
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then new=false; fi
-          if [ "$GITHUB_EVENT_NAME" = push ] && ! git cat-file -e HEAD^1:VERSION 2>/dev/null; then new=false; fi
+          before="$(git show HEAD^1:VERSION 2>/dev/null | tr -d '[:space:]' || true)"
+          if [ "$GITHUB_EVENT_NAME" = push ] && { [ -z "$before" ] || [ "$before" = "$version" ]; }; then new=false; fi
           echo "new=$new" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
