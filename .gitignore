@@ -26,3 +26,7 @@ next-env.d.ts
 # Modification plans
 *_modifications_rev_*.md
 *_Modifications_Rev_*.md
+
+# Python caches and emulator audit output
+__pycache__/
+test_artifacts/
