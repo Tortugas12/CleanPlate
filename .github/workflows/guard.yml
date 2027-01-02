@@ -1,0 +1,45 @@
+name: Rule guard
+
+# pull_request_target runs this file and the guard scripts from the base branch, so a PR cannot rewrite
+# its own judge. The PR's commits are only read with git. Never check them out or run them here.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: "guard-${{ github.event.pull_request.number }}"
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: guard
+    # Dependency updates carry no handoff or version bump. The owner reviews them by hand.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the pull request commits without checking them out
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "pull/$NUMBER/head"
+
+      - name: Check the rules
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/guard --base "$BASE" --head "$HEAD_SHA" --branch "$BRANCH"
+          --labels "$LABELS" --repository "$GITHUB_REPOSITORY"
